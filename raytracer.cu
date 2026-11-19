@@ -21,7 +21,8 @@
         }                                                                     \
     } while (0)
 
-#define BVH4_STACK_SIZE 32
+//AI[301] #define BVH4_STACK_SIZE 32
+#define BVH4_STACK_SIZE 64   // AI [301] (Alex): DRAEM BVH collapsed to BVH4 is 22 levels deep; worst-case traversal stack 64 (32 could drop children)
 #define MAX_LIGHTS      3
 #define MAX_BOUNCES     4
 #define DEFAULT_SPP     1
@@ -278,7 +279,8 @@ __global__ void kTrace(
             Vec3  Lpos  = {L[0], L[1], L[2]};
             Vec3  Lcol  = {L[3], L[4], L[5]};
             float Lint  = L[6];
-            Vec3  toL   = Lpos - P;
+            //AI[207] Vec3  toL   = Lpos - P;
+            Vec3  toL   = Lpos - Poff;   // AI [207] (Alex): DRAEM takes ndotl, the shadow direction and its length from Poff
             float distL = sqrtf(dot(toL, toL));
             if (distL < 1e-6f) continue;
             Vec3  Ldir  = toL * (1.0f / distL);
@@ -289,7 +291,8 @@ __global__ void kTrace(
             ShadowQ& sq  = shadowBuf[slot];
             sq.ox = Poff.x; sq.oy = Poff.y; sq.oz = Poff.z;
             sq.dx = Ldir.x; sq.dy = Ldir.y; sq.dz = Ldir.z;
-            sq.tmax      = distL - SHADOW_EPS;
+            //AI[207] sq.tmax      = distL - SHADOW_EPS;
+            sq.tmax      = distL;        // AI [207]: DRAEM shadow t_max = |L - Poff|
             sq.ndotL     = ndotL;
             sq.intensity = Lint;
             // Pre-multiply throughput by (1 - metallic) so kShadow's atomicAdd
@@ -311,7 +314,11 @@ __global__ void kTrace(
         uint32_t seed_b = (uint32_t)bounce * 65536u + (uint32_t)sample;
         uint32_t h1 = hash_u32((uint32_t)px, (uint32_t)py, seed_b, 0u);
         uint32_t h2 = hash_u32((uint32_t)px, (uint32_t)py, seed_b, 1u);
-        Vec3 randomDir = cosine_sample_hemisphere(N, u32_to_float(h1), u32_to_float(h2));
+        //AI[207] Vec3 randomDir = cosine_sample_hemisphere(N, u32_to_float(h1), u32_to_float(h2));
+        uint32_t h3 = hash_u32((uint32_t)px, (uint32_t)py, seed_b, 2u);   // AI [207] (Alex): DRAEM's bounce (branch GENERATE_BOUNCE_RAY):
+        Vec3 rnd = {u32_to_float(h1) - 0.5f,                               //   3 uniform randoms in [-0.5, 0.5)
+                    u32_to_float(h2) - 0.5f,
+                    u32_to_float(h3) - 0.5f};
 
         // Mirror reflection: rd' = rd - 2*(rd.N)*N
         float rdN = dot(rd, N);
@@ -320,12 +327,15 @@ __global__ void kTrace(
                           rd.z - 2.0f*rdN*N.z};
 
         // Lerp between mirror and random by roughness, then renormalize.
-        Vec3 nextDir = {
-            mirrorDir.x + (randomDir.x - mirrorDir.x) * roughness,
-            mirrorDir.y + (randomDir.y - mirrorDir.y) * roughness,
-            mirrorDir.z + (randomDir.z - mirrorDir.z) * roughness
-        };
-        nextDir = normalize(nextDir);
+        //AI[207] Vec3 nextDir = {
+        //AI[207]     mirrorDir.x + (randomDir.x - mirrorDir.x) * roughness,
+        //AI[207]     mirrorDir.y + (randomDir.y - mirrorDir.y) * roughness,
+        //AI[207]     mirrorDir.z + (randomDir.z - mirrorDir.z) * roughness
+        //AI[207] };
+        //AI[207] nextDir = normalize(nextDir);
+        Vec3 nextDir = normalize(mirrorDir + rnd * roughness);             // AI [207]: mirror + random * roughness, normalized,
+        float chk = dot(nextDir, N);                                       //   then reflected back above the surface if it points into it
+        if (chk < 0.0f) nextDir = nextDir - N * (2.0f * chk);
 
         throughput.x *= M.x;
         throughput.y *= M.y;
@@ -379,11 +389,13 @@ __global__ void kFinalize(
     int p = blockIdx.x*blockDim.x + threadIdx.x;
     if (p >= numPixels) return;
     auto clamp01 = [](float x){ return fminf(fmaxf(x,0.f),1.f); };
-    img[p] = {
-        (unsigned char)(clamp01(accumR[p]*invSpp)*255.f+0.5f),
-        (unsigned char)(clamp01(accumG[p]*invSpp)*255.f+0.5f),
-        (unsigned char)(clamp01(accumB[p]*invSpp)*255.f+0.5f)
-    };
+    //AI[207] img[p] = {
+    //AI[207]     (unsigned char)(clamp01(accumR[p]*invSpp)*255.f+0.5f),
+    //AI[207]     (unsigned char)(clamp01(accumG[p]*invSpp)*255.f+0.5f),
+    //AI[207]     (unsigned char)(clamp01(accumB[p]*invSpp)*255.f+0.5f)
+    //AI[207] };
+    auto toByte = [&](float x){ return (unsigned char)fminf(floorf(clamp01(x*invSpp)*256.f), 255.f); };  // AI [207] (Alex): DRAEM final
+    img[p] = { toByte(accumR[p]), toByte(accumG[p]), toByte(accumB[p]) };                              //   pass: top 8 mantissa bits of 1 + c
 }
 
 __host__ __device__ static inline uint32_t expandBitsHost(uint32_t v)
@@ -447,9 +459,12 @@ static bool loadScene(const std::string& path, std::vector<float>& out, int& n)
         }
         float* t = out.data() + i*14;
         float metal = 0.0f, rough = 1.0f;
+        //AI[207] int got = std::sscanf(line, "%f %f %f %f %f %f %f %f %f %f %f %f %f %f",
+        //AI[207]                       t+0,t+1,t+2,t+3,t+4,t+5,t+6,t+7,t+8,t+9,t+10,t+11,
+        //AI[207]                       &metal, &rough);
         int got = std::sscanf(line, "%f %f %f %f %f %f %f %f %f %f %f %f %f %f",
                               t+0,t+1,t+2,t+3,t+4,t+5,t+6,t+7,t+8,t+9,t+10,t+11,
-                              &metal, &rough);
+                              &rough, &metal);   // AI [207] (Alex): prepare_scene.py writes r g b roughness metallic (DRAEM main.rs reads it so); was swapped
         if (got < 12) {
             std::fprintf(stderr, "[host] scene.txt: triangle %d has only %d floats (need 12+)\n",
                          i, got);
@@ -559,9 +574,11 @@ int main(int argc, char** argv)
     auto pos_or=[&](size_t i,const char* d){
         return i<positional.size()?positional[i]:std::string(d);
     };
-    std::string scenePath  = pos_or(0,"scene.txt");
+    //AI[301] std::string scenePath  = pos_or(0,"scene.txt");
+    std::string scenePath  = pos_or(0,"scene_draem.txt");   // AI [301] (Alex): DRAEM's triangles (bvh_triangles.txt order) + the simulator's per-triangle materials
     std::string cameraPath = pos_or(1,"camera.txt");
-    std::string bvhPath    = pos_or(2,"bvh4.txt");
+    //AI[301] std::string bvhPath    = pos_or(2,"bvh4.txt");
+    std::string bvhPath    = pos_or(2,"bvh4_draem.txt");    // AI [301]: DRAEM's BVH (bvh_nodes.txt / bvh_leaves.txt) collapsed to 4-wide; same leaves and triangle ranges
     std::string lightsPath = pos_or(3,"lights.txt");
     std::string outPath    = pos_or(4,"output.ppm");
 
@@ -575,8 +592,23 @@ int main(int argc, char** argv)
 
     if (!loadScene(scenePath,   tris,       numTris))              return 1;
     if (!loadBVH4(bvhPath,      bvh4Bounds, bvh4Meta, numNodes))   return 1;
-    if (!loadCamera(cameraPath, cam))                              return 1;
-    if (!loadLights(lightsPath, lightFlat,  numLights))            return 1;
+    //AI[207] if (!loadCamera(cameraPath, cam))                              return 1;
+    //AI[207] if (!loadLights(lightsPath, lightFlat,  numLights))            return 1;
+    // AI [207] (Alex): camera and lights hardcoded, the same values as the DRAEM firmware (branch CAM_* / LIGHTn_* words,
+    //   leaf LIGHT_INTENSITY). camera.txt / lights.txt are no longer read.
+    cam.pos = {569.f, 159.f, -839.f};
+    cam.dir = {0.6293580532073975f, -0.5691384673118591f, 0.5293084979057312f};
+    cam.up  = {0.f, 1.f, 0.f};        // R = normalize(cross(F, up)) = (-0.6437, 0, 0.7652), U = cross(R, F): firmware CAM_RIGHT / CAM_UP
+    cam.fov = 90.f;                   // vertical; firmware CAM_INV_FOCAL = 1/720 at 2560x1440
+    cam.W = 2560; cam.H = 1440;
+    const float kLights[MAX_LIGHTS * 7] = {
+        // x      y      z       r    g    b    intensity
+        650.f, 140.f, -700.f,  1.f, 0.f, 0.f, 1.f,
+        500.f, 140.f, -800.f,  0.f, 1.f, 0.f, 1.f,
+        820.f, 140.f, -600.f,  0.f, 0.f, 1.f, 1.f };
+    lightFlat.assign(kLights, kLights + MAX_LIGHTS * 7);
+    numLights = MAX_LIGHTS;
+    (void)cameraPath; (void)lightsPath;
 
     int W=cam.W, H=cam.H, numPixels=W*H;
 

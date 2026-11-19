@@ -11,6 +11,8 @@ ndarray = "0.16"
 ndarray-npy = "0.9"
 csv = "1.3"
 rand = "0.9"
+# AI [ckpt]: checkpoint archives (ckpt.rs)
+zip = { version = "=2.4.2", default-features = false, features = ["deflate-flate2"] }
 
 [profile.dev]
 debug = true

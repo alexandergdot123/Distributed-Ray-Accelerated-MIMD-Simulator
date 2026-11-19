@@ -1,5 +1,5 @@
 Origin = 0x0028
-Bytes = 324
+Bytes = 352
 
 ============ HEX ============
 0x00000028,   //PC = 0x00000028,     line: .data 40        # TODO Double check
@@ -9,34 +9,34 @@ Bytes = 324
 0x69696969,   //PC = 0x00000038,     line:     .data 0x69696969
 0x67676767,   //PC = 0x0000003C,     line:     .data 0x67676767
 0xCAFEBABE,   //PC = 0x00000040,     line:     .data 0xCAFEBABE
-0x0140801F,   //PC = 0x00000044,     line:     lw r0, dram_queue_array_high    
+0x015C801F,   //PC = 0x00000044,     line:     lw r0, dram_queue_array_high    
 0x000007A7,   //PC = 0x00000048,     line:     setmembits r0   
 0x0004FF06,   //PC = 0x0000004C,     line:     srl r14, r15, 4
 0x0003F705,   //PC = 0x00000050,     line:     sll r14, r14, 3
-0x013C809F,   //PC = 0x00000054,     line:     lw r1, dram_queue_array_low      # r1 = upper_addr
+0x0158809F,   //PC = 0x00000054,     line:     lw r1, dram_queue_array_low      # r1 = upper_addr
 0x000E0880,   //PC = 0x00000058,     line:     add r1, r1, r14
 0x0000092C,   //PC = 0x0000005C,     line:     lw_d r2, r1, 0                       # r2 = node_id
 0x000409AC,   //PC = 0x00000060,     line:     lw_d r3, r1, 4 #r3 = is_branch_core
 0x001F9A06,   //PC = 0x00000064,     line:     srl r4, r3, 31
 0x003C811A,   //PC = 0x00000068,     line:     sw r2, ROOT_NODE_ID
 0x0038821A,   //PC = 0x0000006C,     line:     sw r4, IS_BRANCH_CORE
-0x0164821F,   //PC = 0x00000070,     line:     lw r4, AND_MASK
+0x0180821F,   //PC = 0x00000070,     line:     lw r4, AND_MASK
 0x00032202,   //PC = 0x00000074,     line:     and r4, r4, r3
 0x0040821A,   //PC = 0x00000078,     line:     sw r4, NODE_INDEX_OF_ROOT
 0x001E9A86,   //PC = 0x0000007C,     line:     srl r5, r3, 30                       # AI [61]: boot-table bit 30 = this is a clone reboot (set by the donor)
 0x0001AA82,   //PC = 0x00000080,     line:     and r5, r5, 1
-0xFFF0829A,   //PC = 0x00000084,     line:     sw r5, 65520                         # AI [61]: flag for the firmware (unused interrupt-vector slot of pipe 60)
-0x0144801F,   //PC = 0x00000088,     line:     lw r0, dram_queue_addresses_high    
+0xDFF0829A,   //PC = 0x00000084,     line:     sw r5, 57328                         # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65520)
+0x0160801F,   //PC = 0x00000088,     line:     lw r0, dram_queue_addresses_high    
 0x000007A7,   //PC = 0x0000008C,     line:     setmembits r0   
 0x00039705,   //PC = 0x00000090,     line:     sll r14, r2, 3
-0x0148809F,   //PC = 0x00000094,     line:     lw r1, dram_queue_addresses_low      # r1 = upper_addr
+0x0164809F,   //PC = 0x00000094,     line:     lw r1, dram_queue_addresses_low      # r1 = upper_addr
 0x000E0880,   //PC = 0x00000098,     line:     add r1, r1, r14
 0x0000092C,   //PC = 0x0000009C,     line:     lw_d r2, r1, 0                       # r2 = RAY_QUEUE_HIGH
 0x000409AC,   //PC = 0x000000A0,     line:     lw_d r3, r1, 4                       # r3 = RAY_QUEUE_LOW
 0x0030811A,   //PC = 0x000000A4,     line:     sw r2, RAY_QUEUE_HIGH
 0x0034819A,   //PC = 0x000000A8,     line:     sw r3, RAY_QUEUE_LOW
 0x000017A7,   //PC = 0x000000AC,     line:     setmembits r2
-0x01040294,   //PC = 0x000000B0,     line:     bne r5, r0, INIT_SKIP_REGISTER, false  # AI [61]: a clone registers as an owner only after its firmware has booted (r0 = 0 here)
+0x0104FF93,   //PC = 0x000000B0,     line:     beq r15, r15, INIT_SKIP_REGISTER, true # AI [267] (Alex): never register here: main.rs writes the startup owner lists and SLOT_IDX; clones register in CLONE_REG (same size, so the init image layout is unchanged)
 0x000C9980,   //PC = 0x000000B4,     line:     add r3, r3, 12
 0x00019A30,   //PC = 0x000000B8,     line:     atomadd_d r4, r3, 1
 0x00041AAC,   //PC = 0x000000BC,     line:     lw_d r5, r3, 4
@@ -59,27 +59,34 @@ Bytes = 324
 0x00019FB0,   //PC = 0x00000100,     line:     atomadd_d r15, r3, 1
 0x0038821F,   //PC = 0x00000104,     line:     lw r4, IS_BRANCH_CORE
 0x00008002,   //PC = 0x00000108,     line:     and r0, r0, 0
-0x01248213,   //PC = 0x0000010C,     line:     beq r4, r0, download_leaf_core_code, true
-0x014C809F,   //PC = 0x00000110,     line:     lw r1, num_instructions_branch
-0x0150811F,   //PC = 0x00000114,     line:     lw r2, branch_addr_high      # r2 = branch_addr_high
-0x000017A7,   //PC = 0x00000118,     line:     setmembits r2
-0x0154811F,   //PC = 0x0000011C,     line:     lw r2, branch_addr_low
-0x0134FF93,   //PC = 0x00000120,     line:     beq r15, r15, bootloader_reuse, true
-0x0158809F,   //PC = 0x00000124,     line:     lw r1, num_instructions_leaf     # r1 = num_instructions_leaf
-0x015C811F,   //PC = 0x00000128,     line:     lw r2, leaf_addr_high
-0x000017A7,   //PC = 0x0000012C,     line:     setmembits r2
-0x0160811F,   //PC = 0x00000130,     line:     lw r2, leaf_addr_low             # r2 = leaf_addr_low
-0x0168819F,   //PC = 0x00000134,     line:     lw r3, START_OF_DOWNLOADING_MORE_CODE
-0x0014FF93,   //PC = 0x00000138,     line:     beq r15, r15, 20, true   # unconditional jump to bootloader
-0x00004E20,   //PC = 0x0000013C,     line:     .data 20000   
-0x00000000,   //PC = 0x00000140,     line:     .data 0  
-0x00000000,   //PC = 0x00000144,     line:     .data 0  
-0x03C25F30,   //PC = 0x00000148,     line:     .data 63070000  
-0x00000BDF,   //PC = 0x0000014C,     line:     .data 3039   # AI [154]: image ends at RAY_ARRAY = 0x2FC0: (0x2FC0 - 0x44) / 4 = 3039 words ([152]: 3037; [B4]: 3016; [B1]: 2982; originally 2900)
-0x00000000,   //PC = 0x00000150,     line:     .data 0   
-0x000001A8,   //PC = 0x00000154,     line:     .data 424 
-0x000009C4,   //PC = 0x00000158,     line:     .data 2500  
-0x00000000,   //PC = 0x0000015C,     line:     .data 0   
-0x03A2F068,   //PC = 0x00000160,     line:     .data 61010024   
-0x3FFFFFFF,   //PC = 0x00000164,     line:     .data 0x3FFFFFFF                    # AI [61]: was 0x7FFFFFFF; bit 30 is now the clone-boot flag
-0x00000044,   //PC = 0x00000168,     line:     .data 0x44
+0x011C8213,   //PC = 0x0000010C,     line:     beq r4, r0, download_leaf_core_code, true
+0x0168809F,   //PC = 0x00000110,     line:     lw r1, num_instructions_branch
+0x0170811F,   //PC = 0x00000114,     line:     lw r2, branch_addr_low
+0x0124FF93,   //PC = 0x00000118,     line:     beq r15, r15, OWN_STACK_IMAGE, true   # AI [290]
+0x0174809F,   //PC = 0x0000011C,     line:     lw r1, num_instructions_leaf     # r1 = num_instructions_leaf
+0x017C811F,   //PC = 0x00000120,     line:     lw r2, leaf_addr_low             # r2 = leaf_addr_low
+0x0004FA86,   //PC = 0x00000124,     line:     srl r5, r15, 4                       #   at 2_001_000_000 / 2_001_100_000). Every reboot read it from stack 0, one word per load; at the
+0x000CAB06,   //PC = 0x00000128,     line:     srl r6, r5, 12                       #   end of Y38 stack 0's incoming link had ~29.5K far requests queued, ~740 cycles per word, ~1.8M
+0x0002B305,   //PC = 0x0000012C,     line:     sll r6, r6, 2                        #   cycles per boot. Stack = (core_id >> 12) * 4 + ((core_id >> 5) & 3), as [152].
+0x0005AA86,   //PC = 0x00000130,     line:     srl r5, r5, 5
+0x0003AA82,   //PC = 0x00000134,     line:     and r5, r5, 3
+0x00062A83,   //PC = 0x00000138,     line:     or r5, r5, r6                        # my stack 0..7
+0x0001AB06,   //PC = 0x0000013C,     line:     srl r6, r5, 1
+0x000037A7,   //PC = 0x00000140,     line:     setmembits r6                        # membits = stack >> 1
+0x0001AA82,   //PC = 0x00000144,     line:     and r5, r5, 1
+0x001FAA85,   //PC = 0x00000148,     line:     sll r5, r5, 31
+0x00051103,   //PC = 0x0000014C,     line:     or r2, r2, r5                        # address bit 31 = stack & 1
+0x0184819F,   //PC = 0x00000150,     line:     lw r3, START_OF_DOWNLOADING_MORE_CODE
+0x0014FF93,   //PC = 0x00000154,     line:     beq r15, r15, 20, true   # unconditional jump to bootloader
+0x00004E20,   //PC = 0x00000158,     line:     .data 20000   
+0x00000000,   //PC = 0x0000015C,     line:     .data 0  
+0x00000000,   //PC = 0x00000160,     line:     .data 0  
+0x03C25F30,   //PC = 0x00000164,     line:     .data 63070000  
+0x00000D2F,   //PC = 0x00000168,     line:     .data 3375   # AI [350] (Claude): RAY_ARRAY 0x3500: (0x3500 - 0x44) / 4 = 3375 (spawner growth p = (100K - in flight) / 400K, +3; image ends 0x4E48, node base 0x5000)
+0x00000000,   //PC = 0x0000016C,     line:     .data 0   
+0x7744D658,   //PC = 0x00000170,     line:     .data 2001000024                     # AI [290]: + bit 31 / membits of my stack (OWN_STACK_IMAGE); was stack 0, 424
+0x000009F7,   //PC = 0x00000174,     line:     .data 2551   # AI [337] (Claude): leaf RAY_ARRAY 0x2678: (0x2678 - 0x44) / 4 + 106 = 2551 (final pass on stack 0 cores only, +7; image ends 0x3AF8, NODE_ARRAY_TOP 0x4300)
+0x00000000,   //PC = 0x00000178,     line:     .data 0   
+0x77465CF8,   //PC = 0x0000017C,     line:     .data 2001100024                     # AI [290]: + bit 31 / membits of my stack (OWN_STACK_IMAGE); was stack 0, 61010024
+0x3FFFFFFF,   //PC = 0x00000180,     line:     .data 0x3FFFFFFF                    # AI [61]: was 0x7FFFFFFF; bit 30 is now the clone-boot flag
+0x00000044,   //PC = 0x00000184,     line:     .data 0x44

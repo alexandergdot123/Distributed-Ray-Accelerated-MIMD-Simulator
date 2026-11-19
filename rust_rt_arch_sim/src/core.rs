@@ -1,87 +1,192 @@
 use half::f16;
 use std::cell::UnsafeCell;
-use std::io::{self, Write};
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
-// AI debug [40]: per-(core, pc) tally of atomic adds to one DRAM word (root queue count)
-pub const QCNT_WATCH_ADDR: usize = 1_115_000_008;
-pub static QCNT_LOG: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<(u32, u16), (i64, u64)>>> = std::sync::OnceLock::new();
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use crate::{CORES_IN_X_STACK, CoreLog, dram_read_word};
+use crate::memory::{MemKind, MemReq, MemSystem, Reply};
+use crate::{CORES_IN_X_STACK, CORES_IN_Y_STACK, CoreLog};
 
-pub const FP_PIPE_STAGES: usize = 4;
-pub const DIV_LATENCY: usize = 32;
-pub const DRAM_LATENCY_FAR: u64 = 6;
-pub const DRAM_LATENCY_CLOSE: u64 = 6;
-// AI debug [85]: hit counters
-pub static NOC_WATCH_PC: [std::sync::atomic::AtomicU32; 6] = [std::sync::atomic::AtomicU32::new(u32::MAX), std::sync::atomic::AtomicU32::new(u32::MAX), std::sync::atomic::AtomicU32::new(u32::MAX), std::sync::atomic::AtomicU32::new(u32::MAX), std::sync::atomic::AtomicU32::new(u32::MAX), std::sync::atomic::AtomicU32::new(u32::MAX)]; // AI [102]: 0-2 branch, 3-5 leaf
-pub static NOC_WATCH_N: [std::sync::atomic::AtomicU64; 6] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
-pub static DESCEND_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX); // AI [104]
-pub static DESCEND_NULL_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static LEAF_HIT_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-pub static BRANCH_HIT_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-pub static LEAF_WATCH_PC: [std::sync::atomic::AtomicU32; 4] = [std::sync::atomic::AtomicU32::new(u32::MAX), std::sync::atomic::AtomicU32::new(u32::MAX), std::sync::atomic::AtomicU32::new(u32::MAX), std::sync::atomic::AtomicU32::new(u32::MAX)]; // AI [86]
-pub static LEAF_WATCH_N: [std::sync::atomic::AtomicU64; 4] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
-thread_local! {
-    // AI [129] debug: DRAM requests issued per (firmware: 0 leaf / 1 branch, PC word, target stack), per stack thread
-    pub static DRAM_PC_HIST: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
-    // AI [132] debug: instructions executed per (firmware: 0 leaf / 1 branch, PC word), per stack thread
-    pub static PC_EXEC_HIST: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
-}
-pub static LEAF_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static BRANCH_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// Checkpoint save / restore of Core. The file sits next to core.rs (src/ckpt_core.rs), not in src/core/, hence the explicit path.
+#[path = "ckpt_core.rs"]
+pub mod ckpt_core;
+
+// ============================================================================================================================
+// Core model parameters
+// ============================================================================================================================
+
+pub const CTX_CNT: usize = 16; // hardware contexts per core
 pub const REGS_PER_CONTEXT: usize = 16;
-pub const SRAM_SIZE: usize = 64 * 1024; // AI [102]: was 48KB (Alex: up to 64KB)
-pub const NUM_NOC_PIPES: usize = 64;
-pub const HIGH_CAPACITY_NOC_PIPE_CNT: usize = 16;
-pub const HIGH_CAPACITY_PIPE_SLOTS: usize = 16;
-pub const OUTPUT_NOC_FIFO_CAPACITY: usize = 1;
-pub const PRIORITIZE_X: bool = false;
-pub const CORES_IN_X: u16 = 32;
-pub const CORES_IN_Y: u16 = 32;
-pub static BOOT_CLOBBER_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // AI [97]
-pub static STRAY_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // AI debug [153]: STRAY lines printed (capped)
-pub static REBOOT_STATE_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // AI debug [153]
-pub static HS_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // AI debug [156]: HS lines printed (capped)
-pub static DUMP_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // AI debug [158]: ((core + 1) << 8) | ctx of a STRAY sender to dump (0 = none)
-pub static HS_DUMPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // AI debug [158]: sender dumps done (capped)
-// AI debug [159] (Alex: cycle-by-cycle history, ~100K cycles): per-core ring of one u32 per cycle, DRAEM_CYC_RING entries (power of 2,
-//   default 131072 = 512 KB per core, ~4 GB for 8192 cores; 0 = off). Entry = pc (bits 0-15) | ctx (16-19) | issued (bit 20) | valid (bit 21).
-pub fn cyc_ring_len() -> usize { static L: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *L.get_or_init(|| std::env::var("DRAEM_CYC_RING").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|n| if n == 0 { 0 } else { n.next_power_of_two() }).unwrap_or(131072)) }
-#[derive(Clone, Copy, Default)]
-pub struct MboxRec { pub src_core: u16, pub src_ctx: u8, pub src_isb: u8, pub src_pc: u16, pub value: u32, pub sent: u64, pub arrived: u64, pub expected: bool } // AI debug [153]
-pub const DRAM_STACK_SIZE: usize = 1 << 31;
-pub const DRAM_STACK_SIZE_LOG2: usize = 31;
-pub const NOC_FIFO_SIZE: usize = 2; // AI [160]: was 1. Pops now free a slot for the producer only the next cycle (deterministic across threads), so a
-                                     //   1-cycle link needs 2 slots to carry one flit per cycle (credit round trip); 1 slot would halve back-to-back throughput.
-pub const NOC_FIFO_LATENCY: usize = 1;
-// AI [60]: per-instruction tracing is now switchable at run time: DRAEM_TRACE=0 turns it off (default on, as before).
-pub static DEBUG_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+pub const FP_PIPE_STAGES: usize = 4; // cycles from an FP instruction's issue to its result
+pub const DIV_LATENCY: usize = 32; // cycles for a sequential integer divider
+pub const SRAM_SIZE: usize = 56 * 1024; // Per-core SRAM. The interrupt vectors are the top 256 bytes (SRAM_SIZE - 256). Largest images: branch ~53.7 KB, leaf ~49.9 KB.
+
+// ============================================================================================================================
+// On-chip NoC (core-to-core mesh inside a stack)
+// ============================================================================================================================
+
+pub const CORES_IN_X: u16 = 32; // cores per stack in x
+pub const CORES_IN_Y: u16 = 32; // cores per stack in y
+pub const NUM_NOC_PIPES: usize = 64; // mailboxes (input pipes) per core
+pub const HIGH_CAPACITY_NOC_PIPE_CNT: usize = 16; // pipes 0-15 are deep data pipes ...
+pub const HIGH_CAPACITY_PIPE_SLOTS: usize = 16; //   ... of 16 flits each; the others hold 1 flit
+pub const OUTPUT_NOC_FIFO_CAPACITY: usize = 1; // flits a core can have waiting to enter the NoC
+pub const REJECT_SEND_FIFO_CAPACITY: usize = 4; // router-generated rejects waiting to be sent
+pub const PRIORITIZE_X: bool = false; // routing order: true = X first; false = Y first (X only once in the destination row)
+// Slots per NoC link FIFO. A pop frees its slot for the producer only on the next cycle (keeps the stack threads deterministic),
+// so a 1-cycle link needs 2 slots to carry one flit per cycle.
+pub const NOC_FIFO_SIZE: usize = 2;
+pub const NOC_FIFO_LATENCY: usize = 1; // cycles per NoC hop
+pub const NOC_UTIL_EPOCH_LEN: usize = 10000; // cycles per NoC-utilisation epoch (per-core link stats are kept per epoch)
+
+// Mailboxes and router-generated reply codes.
+pub const RAY_REQUEST_MAILBOX_EVEN: u16 = 32; // ray requests arrive on mailbox 32 or 33;
+pub const RAY_REQUEST_MAILBOX_ODD: u16 = 33; //   a request that finds its mailbox full is rejected by the router
+pub const REJECT_RAY_CODE: u32 = 7; // the router's reject reply for such a ray request
+pub const NOC_CLONE_NACK: u32 = 0xE000_0004; // router's bounce for a full pipe 34 (NoC clone request); the firmware treats it as BUSY
+
+// ============================================================================================================================
+// Memory stacks and the address map
+// ============================================================================================================================
+//
+// A full DRAM address is membits << 32 | the 32-bit low address. Two parameters define where it lives:
+//   NPS          number of stacks (CORES_IN_X_STACK x CORES_IN_Y_STACK in main.rs)
+//   stack_bytes  DRAM per stack (DRAEM_STACK_GIB)
+// Stack s holds addresses [s * stack_bytes, (s + 1) * stack_bytes): stack = address / stack_bytes, offset = address % stack_bytes.
+//
+// The firmware lays its data out in 2 GiB windows (window W = addresses [W * 2 GiB, (W + 1) * 2 GiB), 8 windows = 16 GiB), so
+// stack_bytes must be a multiple of 2 GiB (a window never straddles two stacks) and the chip must hold all 8 windows.
+
+pub const FW_WINDOW_BYTES: usize = 1 << 31; // one firmware address window (2 GiB)
+pub const FW_WINDOWS: usize = 8; // windows the firmware uses (16 GiB)
+pub const NPS: usize = (CORES_IN_X_STACK as usize) * (CORES_IN_Y_STACK as usize); // number of stacks
+pub const NUM_CORES: usize = NPS * (CORES_IN_X as usize) * (CORES_IN_Y as usize);
+pub const MAX_STACKS: usize = 16;
+const _: () = assert!(NPS <= MAX_STACKS, "at most 16 stacks (CORES_IN_X_STACK x CORES_IN_Y_STACK)");
+
+/// DRAM per stack in bytes: DRAEM_STACK_GIB, default the smallest multiple of 2 GiB with which NPS stacks hold all 8 windows
+/// (2 GiB at 8+ stacks, 4 GiB at 4 or 6, 8 GiB at 2).
+pub fn stack_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let default_bytes = (FW_WINDOWS + NPS - 1) / NPS * FW_WINDOW_BYTES;
+        let bytes = std::env::var("DRAEM_STACK_GIB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|g| g << 30).unwrap_or(default_bytes);
+        assert!(bytes % FW_WINDOW_BYTES == 0, "DRAEM_STACK_GIB {} must be a multiple of 2 (the firmware's 2 GiB windows may not straddle stacks)", bytes >> 30);
+        assert!(NPS * bytes >= FW_WINDOWS * FW_WINDOW_BYTES, "DRAEM_STACK_GIB {}: {} stacks hold {} GiB, the firmware needs 16 GiB", bytes >> 30, NPS, (NPS * bytes) >> 30);
+        bytes
+    })
+}
+
+/// Firmware windows in the whole address space (NPS x stack_bytes / 2 GiB).
+pub fn num_windows() -> usize {
+    NPS * stack_bytes() / FW_WINDOW_BYTES
+}
+
+/// Stack that holds full address `a`.
 #[inline]
-pub fn debug_on() -> bool { *DEBUG_FLAG.get_or_init(|| std::env::var("DRAEM_TRACE").map(|v| v.trim() != "0").unwrap_or(true)) && SIM_CYCLE.load(std::sync::atomic::Ordering::Relaxed) >= *TRACE_FROM.get_or_init(|| std::env::var("DRAEM_TRACE_FROM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)) }
-// AI [105]: tracing starts at cycle DRAEM_TRACE_FROM (default 0); main.rs stores the current cycle each cycle. Execution is unchanged.
-pub static SIM_CYCLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static TRACE_FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-pub static ENTERED_SNAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // AI [B4]: RAYS_ENTERED (stack 2) for the INFLIGHT line
-pub const NOC_UTIL_EPOCH_LEN: usize = 10000; // AI [B4] (20M-cycle runs; Alex: 10K): was 200. Per-core per-epoch stats are Vec<usize> (8 B): 20M / 200 = 100K epochs x 8192 cores x 9 metrics ~ 59 GB of RAM; 10000 -> ~1.2 GB
-pub const READY_SAMPLE: u64 = 16; // AI [144]: cycles between ready-context samples
-pub const CTX_CNT: usize = 16;
-// Router-generated rejects for ray requests (mailbox 32/33) that arrive at a full mailbox.
-pub const RAY_REQUEST_MAILBOX_EVEN: u16 = 32;
-pub const RAY_REQUEST_MAILBOX_ODD: u16 = 33;
-pub const REJECT_RAY_CODE: u32 = 7;
-pub const NOC_CLONE_NACK: u32 = 0xE000_0004; // AI [113]: router bounce for a full pipe 34 (clone firmware treats it like BUSY)
-pub const REJECT_SEND_FIFO_CAPACITY: usize = 4;
+pub fn phys_stack(a: usize) -> usize {
+    let s = a / stack_bytes();
+    assert!(s < NPS, "DRAM address {:#x} is outside the {} stacks x {} GiB", a, NPS, stack_bytes() >> 30);
+    s
+}
+
+/// Offset of full address `a` inside its stack's DRAM.
+#[inline]
+pub fn phys_off(a: usize) -> usize {
+    a % stack_bytes()
+}
+
+// ============================================================================================================================
+// Per-stack statistics
+// ============================================================================================================================
+
+// The firmware's RAYS_COMPLETED word. Every finished ray atomically adds to it (a miss adds 16 - 4 * bounce, covering the rays
+// it will never spawn), so the number of adds, not its value, is the number of real finished rays (StackStats::real_done).
+pub const RAYS_COMPLETED_FULL_ADDR: usize = 7 * FW_WINDOW_BYTES + 1_500_000_000;
+
+/// DRAEM_READY_HIST=1: every core samples how many worker contexts could issue (Core::ready_hist; READYCTX / READYCORE lines).
+/// Off by default: each sample decodes the next instruction of all 15 worker contexts.
+fn ready_hist_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DRAEM_READY_HIST").map(|v| v.trim() == "1").unwrap_or(false))
+}
+
+/// DRAEM_MONITOR=1: collect the monitoring statistics (per-PC execution, taken-branch and DRAM-request counts, per-core NoC link,
+/// mailbox and no-issue counts per epoch) and print the monitoring reports (main.rs). Off by default: only the counts the progress
+/// lines need (finished rays, triangle hits) are kept.
+pub fn monitor_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DRAEM_MONITOR").map(|v| v.trim() == "1").unwrap_or(false))
+}
+
+/// DRAEM_DEBUG_HIST=1: every core keeps a DebugHist (32 KB), printed when a core panics and by the end-of-run LEAF_BUSY dump.
+/// Off by default.
+fn debug_hist_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DRAEM_DEBUG_HIST").map(|v| v.trim() == "1").unwrap_or(false))
+}
+
+/// One core's recent history, for debugging (Core::debug).
+pub struct DebugHist {
+    pc: Vec<(u16, u32)>,                   // per context c, a ring of its last 256 executed (pc, cycle) at [c * 256, c * 256 + 256)
+    pc_idx: [usize; 16],                   // next slot of each context's ring
+    mbox_last: [(u16, u16, u32, u64); 16], // last delivery to each data mailbox 0-15: origin x, origin y, value, cycle
+}
+
+impl DebugHist {
+    fn new() -> Self {
+        DebugHist { pc: vec![(0, 0); 16 * 256], pc_idx: [0; 16], mbox_last: [(0, 0, 0, 0); 16] }
+    }
+    fn record_pc(&mut self, c: usize, pc: u16, cycle: u32) {
+        let k = self.pc_idx[c];
+        self.pc[c * 256 + k] = (pc, cycle);
+        self.pc_idx[c] = (k + 1) & 255;
+    }
+    /// Context c's last n executed (pc, cycle), oldest first.
+    fn recent_pcs(&self, c: usize, n: usize) -> Vec<(u16, u32)> {
+        (256 - n..256).map(|i| self.pc[c * 256 + ((self.pc_idx[c] + i) & 255)]).collect()
+    }
+}
+
+pub const READY_SAMPLE: u64 = 16; // cycles between samples of how many worker contexts could issue (Core::ready_hist)
+
+/// Statistics of one stack's cores. Each stack owns one (Stack::stats) and passes it to its cores' tick(); only that stack's
+/// thread touches it. main.rs prints them (PCEXEC / DRAMPC / BRTAKEN lines) and sums them over the stacks (INFLIGHT line).
+pub struct StackStats {
+    pub pc_exec: Vec<u64>,           // instructions executed, index image * 4096 + pc / 4 (image: 0 leaf, 1 branch)
+    pub dram_pc: Vec<u64>,           // DRAM requests issued, index (image * 4096 + pc / 4) * MAX_STACKS + target stack
+    pub br_taken: HashMap<u32, u64>, // taken conditional branches, key image << 16 | pc
+    pub leaf_hit_pc: u32,            // leaf instruction that records a triangle hit (looked up in the listing by main.rs) ...
+    pub leaf_hits: u64,              //   ... and how often it ran
+    pub branch_hit_pc: u32,          // same for the branch image
+    pub branch_hits: u64,
+    pub real_done: u64, // real finished rays: atomic adds to RAYS_COMPLETED issued by this stack's cores
+}
+
+impl StackStats {
+    pub fn new(leaf_hit_pc: u32, branch_hit_pc: u32) -> Self {
+        StackStats {
+            pc_exec: vec![0; 2 * 4096],
+            dram_pc: vec![0; 2 * 4096 * MAX_STACKS],
+            br_taken: HashMap::new(),
+            leaf_hit_pc,
+            leaf_hits: 0,
+            branch_hit_pc,
+            branch_hits: 0,
+            real_done: 0,
+        }
+    }
+}
+
 struct Inner<T> {
     buffer: Box<[UnsafeCell<MaybeUninit<T>>]>,
     capacity: usize,
     head: AtomicUsize, // producer writes
     tail: AtomicUsize, // consumer writes
-    pop_mark: std::sync::atomic::AtomicU64, // AI [160]: (cycle << 16) | pops the consumer made in that cycle (NoC links only)
+    pop_mark: AtomicU64, // AI [160]: (cycle << 16) | pops the consumer made in that cycle (NoC links only)
 }
 
 unsafe impl<T: Send> Send for Inner<T> {}
@@ -99,7 +204,7 @@ impl<T> Inner<T> {
             capacity,
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
-            pop_mark: std::sync::atomic::AtomicU64::new(0),
+            pop_mark: AtomicU64::new(0),
         }
     }
 
@@ -432,12 +537,6 @@ impl PrioritizedInner {
         self.lanes[0].is_empty() && self.lanes[1].is_empty()
     }
 
-    /// Conservative: returns true if EITHER lane is full. Use is_full_for
-    /// for accurate per-flit admission checks.
-    #[inline]
-    fn is_full_any(&self) -> bool {
-        self.lanes[0].is_full() || self.lanes[1].is_full()
-    }
 
     #[inline]
     fn is_full_for(&self, mailbox_id: u16) -> bool {
@@ -510,12 +609,6 @@ impl PrioritizedFlitQueue {
         self.inner.is_empty()
     }
 
-    /// Returns true if EITHER lane is full. For accurate admission checks
-    /// when you have a specific flit, use is_full_for.
-    #[inline]
-    pub fn is_full(&self) -> bool {
-        self.inner.is_full_any()
-    }
 
     #[inline]
     pub fn is_full_for(&self, mailbox_id: u16) -> bool {
@@ -550,10 +643,6 @@ impl PrioritizedFlitFeeder {
         self.q.push(flit)
     }
 
-    #[inline]
-    pub fn is_full(&self) -> bool {
-        self.q.is_full_any()
-    }
 
     #[inline]
     pub fn is_full_for(&self, mailbox_id: u16) -> bool {
@@ -561,7 +650,7 @@ impl PrioritizedFlitFeeder {
     }
 
     #[inline]
-    pub fn is_full_for_at(&self, mailbox_id: u16, cyc: u64) -> bool { // AI [160]
+    pub fn is_full_for_at(&self, mailbox_id: u16, cyc: u64) -> bool {
         self.q.is_full_for_at(mailbox_id, cyc)
     }
 
@@ -664,11 +753,6 @@ pub struct Flit {
     destination_y: u16,
     origin_x: u16,
     origin_y: u16,
-    // AI debug [153]: who sent it (router-generated rejects / NACKs: src_ctx 0xFE / 0xFD, src_pc 0)
-    src_ctx: u8,
-    src_isb: u8,
-    src_pc: u16,
-    sent_cycle: u64,
 }
 
 
@@ -741,7 +825,7 @@ pub enum Operation {
     SendFlit,
     GetLowClock,
 }
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 enum FpType {
     Fp32,
     Fp16,
@@ -766,7 +850,7 @@ impl DecodedInstruction {
         println!("DecodedInstruction {{");
         println!("  raw_instruction: 0x{:08X}", self.raw_instruction);
         println!("  operation: {:?}", self.operation);
-        println!("  fp_type: unimplemented for now");
+        println!("  fp_type: {:?}", self.fp_type);
         println!("  sr1: {}", self.sr1);
         println!(
             "  sr1_val: 0x{:08X} ({})",
@@ -886,7 +970,6 @@ pub fn fp8_mul(a: u8, b: u8) -> u8 {
 }
 
 fn decode_instruction(instruction_word: u32, pc: u16) -> DecodedInstruction {
-    // Dummy implementation for illustration purposes
     let op_type = match instruction_word & 0x7F {
         0 => Operation::Add,
         1 => Operation::Sub,
@@ -1029,6 +1112,7 @@ pub struct LongDramOp {
     pub(crate) ready_cycle: u64, // AI [128]: cycle the core may consume it (memory model completion + return link)
     pub(crate) sent_cycle: u64,  // AI [160]: cycle the servicing stack sent it (cross-stack replies are applied only in a later cycle)
     pub(crate) src_stack: usize, // AI [160]: servicing stack (deterministic tie order)
+    pub(crate) hop_vc: u8,       // AI [310]: virtual channel it occupies on its current ring link
 }
 
 #[derive(Clone)]
@@ -1040,19 +1124,9 @@ pub struct LongDramRequest {
     pub(crate) core_id: u32,
     pub(crate) origin_stack: usize,
     pub(crate) issue_cycle: u64, // AI [128]: for the far-link arrival time at the target stack's cache
-}
-
-
-
-
-
-
-
-/// Outcome of a routing attempt: did the flit move, and where did the contention happen?
-enum RouteOutcome {
-    Sent,              // flit was forwarded; caller should consider it consumed
-    Blocked(Direction), // outbound feeder full; caller may want to bump congestion
-    NoSuchNoc,         // the chosen outbound NOC doesn't exist (edge of mesh)
+    pub(crate) dbg_pc: u16,      // AI debug [174]: issuing PC (debug prints only)
+    pub(crate) hop_from: usize,  // AI [308]: stack that sent it on its last hop (router input; deterministic tie order)
+    pub(crate) hop_vc: u8,       // AI [310]: virtual channel it occupies on its current ring link
 }
 
 #[derive(Clone, Copy)]
@@ -1072,11 +1146,10 @@ pub struct Core {
     fetch_pc: Option<u16>,
     fp_pipe: SpscQueue<PipelineStage>,
     dram_long_response: Option<Eater<LongDramOp>>, //input from other dram stack
-    dram_long_request: Option<Vec<Sender<LongDramRequest>>>, //output to other dram stacks
     fp_accumulation: Vec<u32>,
     div_seq: SpscQueue<PipelineStage>,
     context_cnt: usize,
-    dram_pending: Vec<LongDramOp>, // AI [128]: DRAM replies received but not yet due (replaces the fixed-latency dram_long_queue / dram_short_queue)
+    dram_pending: Vec<LongDramOp>, // AI [128]: DRAM replies received but not yet due
     context_in_progress: usize,
     register_file: Vec<u32>,
     register_ready: Vec<bool>,
@@ -1094,7 +1167,8 @@ pub struct Core {
     right_noc_congestion: Vec<usize>,
     mailbox_congestion: Vec<usize>,
     core_busy: Vec<usize>,
-    ready_hist: [u64; 16], // AI [144] debug: samples (every READY_SAMPLE cycles) by how many worker contexts (0-14) could issue
+    monitor: bool, // DRAEM_MONITOR=1: keep the NoC / no-issue epoch counts and the StackStats per-PC counts
+    ready_hist: Option<[u64; 16]>, // DRAEM_READY_HIST=1: samples (every READY_SAMPLE cycles) by how many worker contexts (0-14) could issue; None = off
     dram_bytes_read_close: usize,
     dram_bytes_read_far: usize,
     dram_bytes_wrote_close: usize,
@@ -1113,21 +1187,11 @@ pub struct Core {
     output_noc_send: PrioritizedFlitQueue,
     reject_send: PrioritizedFlitQueue, // router-generated ray rejects, separate from thread sends
     auto_rejects: usize,
-    pc_hist: Vec<(u16, u32)>, // AI debug [44]: per-context ring of the last 256 executed (pc, cycle)
-    pc_hist_idx: [usize; 16],
-    cyc_ring: Vec<u32>,          // AI debug [159]: per-cycle (pc, ctx, issued) ring, cyc_ring_len() entries
-    cyc_rec: u32,                // AI debug [159]: this cycle's entry (set when an instruction issues)
+    debug: Option<Box<DebugHist>>, // DRAEM_DEBUG_HIST=1: recent-history buffers for the crash / end-of-run dumps (None = off)
     mailbox_full_reported: [bool; NUM_NOC_PIPES], // debug: print first full-mailbox stall per mailbox
-    mbox_last: [(u16, u16, u32, u64); 16], // AI debug [123]: last delivery per data mailbox 0-15: origin x, y, value, cycle
-    data_expect: [i32; 16],      // AI debug [153]: data words still owed to each data mailbox 0-15 by ACKs this core sent
-    req_pending: [(u16, u64, u32); 16], // AI debug [156]: per context, the ray request (32/33) awaiting a reply: dest core (0xFFFF none), cycle, word
-    ack_to: [(u16, u64); 16],    // AI debug [156]: per context, the requester core of this core's last ray ACK and its cycle
-    ack_recv: [(u32, u8, u64); 16], // AI debug [157]: per context, the last ACK word it received, data words it may still send on it, cycle
-    trace_ctx: usize,            // AI debug [158]: context being traced after an HS event
-    trace_left: u16,             // AI debug [158]: instructions of trace_ctx still to print
-    clone_go_cycle: u64,         // AI debug [153]: cycle of this core's last NoC-clone GO (pipe 0 stream legit for a while after)
-    mbox_ring: Vec<MboxRec>,     // AI debug [153]: last 8 deliveries per data mailbox 0-15 (16 x 8)
-    mbox_ring_idx: [u8; 16],
+    trace_on: bool,   // DRAEM_TRACE=1 (default off): print per-instruction traces ...
+    trace_from: u64,  //   ... from cycle DRAEM_TRACE_FROM (default 0)
+    quiet_irq: bool,  // DRAEM_QUIET_IRQ (default 1): 0 prints an "is clearing interrupt" line per mailbox read
     noc_recv_fifo: Vec<SpscQueue<u32>>,
     interrupt_enable: Vec<Vec<bool>>,
 
@@ -1137,6 +1201,65 @@ pub struct Core {
     cycle: u64,
 }
 impl Core {
+    /// Count a taken conditional branch at `pc` (StackStats::br_taken).
+    fn note_branch_taken(&self, stats: &mut StackStats, pc: u16) {
+        if !self.monitor {
+            return;
+        }
+        let key = (((self.read_sram_word(&0x38u16) != 0) as u32) << 16) | pc as u32;
+        *stats.br_taken.entry(key).or_insert(0) += 1;
+    }
+    /// True when per-instruction tracing is on at this cycle.
+    #[inline]
+    fn trace_now(&self) -> bool {
+        self.trace_on && self.cycle >= self.trace_from
+    }
+    /// True when this cycle's instruction should be traced: tracing is on, and this core and the running context are monitored
+    /// (an empty core list / a negative context = all).
+    #[inline]
+    fn tracing(&self, cores_to_monitor: &[u32], context_to_monitor: i32) -> bool {
+        self.trace_now()
+            && (cores_to_monitor.is_empty() || cores_to_monitor.contains(&self.core_id))
+            && (context_to_monitor < 0 || context_to_monitor == self.context_in_progress as i32)
+    }
+    /// Register-file index of register `r` of the running context.
+    #[inline]
+    fn reg_idx(&self, r: usize) -> usize {
+        self.context_in_progress * REGS_PER_CONTEXT + r
+    }
+    /// Register `r` of the running context.
+    #[inline]
+    fn reg(&self, r: usize) -> u32 {
+        self.register_file[self.reg_idx(r)]
+    }
+    /// Write register `r` of the running context.
+    #[inline]
+    fn set_reg(&mut self, r: usize, value: u32) {
+        let i = self.reg_idx(r);
+        self.register_file[i] = value;
+    }
+    /// Full DRAM address of a DRAM load / store: the 16-bit immediate (imm form) or sr1 + imm, with the context's membits on top.
+    #[inline]
+    fn dram_address(&self, ins: &DecodedInstruction) -> usize {
+        let low = if ins.imm_1 != 0 { ins.imm_0 as u16 as usize } else { self.reg(ins.sr1).wrapping_add(ins.imm_0) as usize };
+        low | (self.memory_bits[self.context_in_progress] as usize) << 32
+    }
+    /// A request to another stack's DRAM, entering this stack's router this cycle.
+    #[inline]
+    fn far_request(&self, ins: &DecodedInstruction, address: usize, register_index: usize, value_to_write: u32) -> LongDramRequest {
+        LongDramRequest {
+            register_index,
+            address,
+            op: ins.operation,
+            value_to_write,
+            core_id: self.core_id,
+            origin_stack: self.top_bits_dram_stack,
+            issue_cycle: self.cycle,
+            hop_from: self.top_bits_dram_stack,
+            hop_vc: 0,
+            dbg_pc: self.pc[self.context_in_progress] as u16,
+        }
+    }
     pub fn new(id: u32, x_dim: u16, y_dim: u16, dram_top_bits: usize) -> Self {
         let init_time_mem: [u32; 12] = [
             0x00008002, //PC = 0x00000000,     line: and r0, r0, 0 #00
@@ -1172,7 +1295,7 @@ impl Core {
             y_dim,
             fetch_pc: None,
             fp_pipe: SpscQueue::<PipelineStage>::new(FP_PIPE_STAGES),
-            dram_pending: Vec::new(), // AI [128]
+            dram_pending: Vec::new(),
             context_cnt: 1,
             ctx_ownership: 0,
             context_in_progress: 0,
@@ -1194,10 +1317,9 @@ impl Core {
                     noc_input_pipes.push(SpscQueue::<u32>::new(HIGH_CAPACITY_PIPE_SLOTS));
                 }
                 for pipe in HIGH_CAPACITY_NOC_PIPE_CNT..NUM_NOC_PIPES {
-                    // AI [112]/[138]: pipes 32-63 (ray requests, NoC-clone handshake and spares) hold 4 flits (was 1), so a word waiting to be read
-                    // does not immediately block lane 1 at the router. 16-31 (one response per context) stay at 1 slot.
-                    // AI [138]: the ray-request mailboxes 32/33 hold 4 as well (the router still bounces a reject when full).
-                    noc_input_pipes.push(SpscQueue::<u32>::new(if pipe >= 32 { 4 } else { 1 })); // AI [138] (Alex): 32/33 too (was 1)
+                    // Pipes 32-63 (ray requests 32/33, NoC-clone handshake, spares) hold 4 flits, so a word waiting to be read does not
+                    // immediately block lane 1 at the router (a full 32/33 still bounces a reject). 16-31 (one response per context) hold 1.
+                    noc_input_pipes.push(SpscQueue::<u32>::new(if pipe >= 32 { 4 } else { 1 }));
                 }
 
                 noc_input_pipes
@@ -1210,23 +1332,12 @@ impl Core {
             output_noc_send: PrioritizedFlitQueue::new(OUTPUT_NOC_FIFO_CAPACITY),
             reject_send: PrioritizedFlitQueue::new(REJECT_SEND_FIFO_CAPACITY),
             auto_rejects: 0,
-            pc_hist: vec![(0, 0); 16 * 256],
-            pc_hist_idx: [0; 16],
-            cyc_ring: vec![0u32; cyc_ring_len()],
-            cyc_rec: 0,
+            debug: if debug_hist_enabled() { Some(Box::new(DebugHist::new())) } else { None },
             mailbox_full_reported: [false; NUM_NOC_PIPES],
-            mbox_last: [(0, 0, 0, 0); 16],
-            data_expect: [0; 16],
-            req_pending: [(0xFFFF, 0, 0); 16],
-            ack_to: [(0xFFFF, 0); 16],
-            ack_recv: [(0, 0, 0); 16],
-            trace_ctx: 0,
-            trace_left: 0,
-            clone_go_cycle: 0,
-            mbox_ring: vec![MboxRec::default(); 16 * 8],
-            mbox_ring_idx: [0; 16],
+            trace_on: std::env::var("DRAEM_TRACE").map(|v| v.trim() != "0").unwrap_or(false),
+            trace_from: std::env::var("DRAEM_TRACE_FROM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+            quiet_irq: std::env::var("DRAEM_QUIET_IRQ").map(|v| v.trim() != "0").unwrap_or(true),
             top_bits_dram_stack: dram_top_bits,
-            dram_long_request: None,
             dram_long_response: None,
             dram_bytes_read_close: 0,
             dram_bytes_read_far: 0,
@@ -1246,7 +1357,8 @@ impl Core {
             right_noc_congestion: vec![],
             mailbox_congestion: vec![],
             core_busy: vec![],
-            ready_hist: [0; 16], // AI [144]
+            monitor: monitor_enabled(),
+            ready_hist: if ready_hist_enabled() { Some([0; 16]) } else { None },
         }
     }
     fn dump_instruction(&self, inst: &DecodedInstruction) {
@@ -1311,7 +1423,7 @@ impl Core {
     #[inline]
     fn lane_full(&self, dir: Direction, mailbox: u16) -> bool {
         match dir {
-            Direction::Right => self.right_noc.as_ref().unwrap().feeder.is_full_for_at(mailbox, self.cycle), // AI [160]
+            Direction::Right => self.right_noc.as_ref().unwrap().feeder.is_full_for_at(mailbox, self.cycle), // start-of-cycle occupancy (deterministic across stack threads)
             Direction::Left  => self.left_noc.as_ref().unwrap().feeder.is_full_for_at(mailbox, self.cycle),
             Direction::Up    => self.up_noc.as_ref().unwrap().feeder.is_full_for_at(mailbox, self.cycle),
             Direction::Down  => self.down_noc.as_ref().unwrap().feeder.is_full_for_at(mailbox, self.cycle),
@@ -1320,6 +1432,9 @@ impl Core {
 
     #[inline]
     fn bump_util(&mut self, dir: Direction) {
+        if !self.monitor {
+            return;
+        }
         let epoch = self.cycle as usize / NOC_UTIL_EPOCH_LEN;
         let v = match dir {
             Direction::Right => &mut self.right_noc_util,
@@ -1333,6 +1448,9 @@ impl Core {
 
     #[inline]
     fn bump_congestion(&mut self, dir: Direction) {
+        if !self.monitor {
+            return;
+        }
         let epoch = self.cycle as usize / NOC_UTIL_EPOCH_LEN;
         let v = match dir {
             Direction::Right => &mut self.right_noc_congestion,
@@ -1346,6 +1464,9 @@ impl Core {
 
     #[inline]
     fn bump_mailbox_congestion(&mut self) {
+        if !self.monitor {
+            return;
+        }
         let epoch = self.cycle as usize / NOC_UTIL_EPOCH_LEN;
         while self.mailbox_congestion.len() <= epoch {
             self.mailbox_congestion.push(0);
@@ -1370,7 +1491,7 @@ impl Core {
     #[inline]
     fn pop_inbound(&mut self, from: Direction) -> Flit {
         match from {
-            Direction::Right => { let c = self.cycle; self.right_noc.as_mut().unwrap().eater.pop_ready(c).unwrap() } // AI [160]
+            Direction::Right => { let c = self.cycle; self.right_noc.as_mut().unwrap().eater.pop_ready(c).unwrap() }
             Direction::Left  => { let c = self.cycle; self.left_noc.as_mut().unwrap().eater.pop_ready(c).unwrap() }
             Direction::Up    => { let c = self.cycle; self.up_noc.as_mut().unwrap().eater.pop_ready(c).unwrap() }
             Direction::Down  => { let c = self.cycle; self.down_noc.as_mut().unwrap().eater.pop_ready(c).unwrap() }
@@ -1409,10 +1530,7 @@ impl Core {
             ),
         };
 
-        // No outbound port that direction → routing bug. Stay silent (no util/congestion).
-        if !self.has_noc(dir) {
-            return;
-        }
+        assert!(self.has_noc(dir), "core ({},{}): no link toward ({},{}) (mailbox {})", self.x_dim, self.y_dim, dest_x, dest_y, mailbox);
 
         // Lane full → tried but couldn't.
         if self.lane_full(dir, mailbox) {
@@ -1445,9 +1563,7 @@ impl Core {
                 return true;
             }
         };
-        if !self.has_noc(dir) {
-            return false;
-        }
+        assert!(self.has_noc(dir), "core ({},{}): no link toward ({},{}) for a reject (mailbox {})", self.x_dim, self.y_dim, dest_x, dest_y, mailbox);
         if self.lane_full(dir, mailbox) {
             self.bump_congestion(dir);
             return false;
@@ -1475,13 +1591,7 @@ impl Core {
             let Some(f) = noc.eater.peek_ready(self.cycle) else { return; }; // AI [160]: only a head that is ready this cycle
             (f.destination_x, f.destination_y, f.mailbox_id, f.cycle_to_read <= self.cycle, f.value_to_send, f.origin_x, f.origin_y)
         };
-        if orig_x == 27 && orig_y == 34 && mailbox == 0 {
-            println!("flit processing at {}, {} going to {}, {}, orig {}, {}", self.core_id / 128, self.core_id % 128, dest_x, dest_y, orig_x, orig_y);
-        }
         if !ready {
-            if orig_x == 27 && orig_y == 34 && mailbox == 0 {
-                println!("flit BLOCKED at {}, {} going to {}, {}", self.core_id / 128, self.core_id % 128, dest_x, dest_y);
-            }
             return;
         }
 
@@ -1508,7 +1618,6 @@ impl Core {
                         cycle_to_read: self.cycle + 1,
                         origin_x: self.x_dim,
                         origin_y: self.y_dim,
-                        src_ctx: 0xFE, src_isb: 0, src_pc: 0, sent_cycle: self.cycle, // AI debug [153]
                     };
                     let _ = self.reject_send.push(reject);
                     self.auto_rejects += 1;
@@ -1531,7 +1640,6 @@ impl Core {
                         cycle_to_read: self.cycle + 1,
                         origin_x: self.x_dim,
                         origin_y: self.y_dim,
-                        src_ctx: 0xFD, src_isb: 0, src_pc: 0, sent_cycle: self.cycle, // AI debug [153]
                     };
                     let _ = self.reject_send.push(nack);
                     self.auto_rejects += 1;
@@ -1546,44 +1654,8 @@ impl Core {
                 return;
             }
             let flit = self.pop_inbound(from);
-            if (flit.mailbox_id as usize) < 16 { self.mbox_last[flit.mailbox_id as usize] = (flit.origin_x, flit.origin_y, flit.value_to_send, self.cycle as u64); } // AI debug [123]
-            if (16..32).contains(&(flit.mailbox_id as usize)) && flit.value_to_send >> 31 == 0 { // AI debug [156]: reply side of the handshake
-                let c = flit.mailbox_id as usize - 16;
-                let src_core = flit.origin_y * (CORES_IN_X * CORES_IN_X_STACK) + flit.origin_x;
-                let p = self.req_pending[c];
-                if (p.0 == 0xFFFF || p.0 != src_core) && HS_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 {
-                    println!("HS {} core {} ctx {} value 0x{:08X} hdr {} from core {} ctx {} {} pc 0x{:04X} sent {} arrived {} | pending dest {} since {} word 0x{:08X} | my ctx pc 0x{:04X} fill {}",
-                        if p.0 == 0xFFFF { "REPLY_NO_REQ" } else { "REPLY_WRONG_SRC" }, self.core_id, c, flit.value_to_send, flit.value_to_send >> 24, src_core, flit.src_ctx,
-                        if flit.src_isb != 0 { "branch" } else { "leaf" }, flit.src_pc, flit.sent_cycle, self.cycle, p.0, p.1, p.2, self.pc[c], self.noc_recv_fifo[flit.mailbox_id as usize].len());
-                }
-                if flit.value_to_send >> 24 == 5 { // AI debug [157]: this context may now send 16 data words to the core / pipe named in the ACK
-                    if self.ack_recv[c].1 != 0 && HS_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 {
-                        println!("HS ACK_OVERLAP core {} ctx {} new ack 0x{:08X} from core {} at {} | old ack 0x{:08X} at {} words left {}", self.core_id, c, flit.value_to_send, src_core, self.cycle, self.ack_recv[c].0, self.ack_recv[c].2, self.ack_recv[c].1);
-                                    self.hs_dump(c, "ACK_OVERLAP"); // AI debug [158]
-                    }
-                    self.ack_recv[c] = (flit.value_to_send, 16, self.cycle);
-                }
-                self.req_pending[c] = (0xFFFF, 0, 0);
-            }
-            if (flit.mailbox_id as usize) < 16 { // AI debug [153]: account every data-mailbox delivery against the ACKs this core sent
-                let m = flit.mailbox_id as usize;
-                let src_core = flit.origin_y * (CORES_IN_X * CORES_IN_X_STACK) + flit.origin_x;
-                if self.data_expect[m] > 0 && self.ack_to[m].0 != src_core && HS_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 { // AI debug [156]
-                    println!("HS DATA_WRONG_SRC core {} pipe {} value 0x{:08X} from core {} ctx {} {} pc 0x{:04X} sent {} arrived {} | acked core {} at {} owed {}",
-                        self.core_id, m, flit.value_to_send, src_core, flit.src_ctx, if flit.src_isb != 0 { "branch" } else { "leaf" }, flit.src_pc, flit.sent_cycle, self.cycle, self.ack_to[m].0, self.ack_to[m].1, self.data_expect[m]);
-                }
-                let expected = if self.data_expect[m] > 0 { self.data_expect[m] -= 1; true }
-                               else { m == 0 && self.cycle.saturating_sub(self.clone_go_cycle) < 1_000_000 && self.clone_go_cycle > 0 };
-                let k = self.mbox_ring_idx[m] as usize;
-                self.mbox_ring[m * 8 + k] = MboxRec { src_core, src_ctx: flit.src_ctx, src_isb: flit.src_isb, src_pc: flit.src_pc, value: flit.value_to_send, sent: flit.sent_cycle, arrived: self.cycle, expected };
-                self.mbox_ring_idx[m] = ((k + 1) & 7) as u8;
-                if !expected && STRAY_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2000 {
-                    println!("STRAY core {} pipe {} value 0x{:08X} from core {} ctx {} {} pc 0x{:04X} sent {} arrived {} | my ctx {} pc 0x{:04X} fill {} expect {:?}",
-                        self.core_id, m, flit.value_to_send, src_core, flit.src_ctx, if flit.src_isb != 0 { "branch" } else { "leaf" }, flit.src_pc, flit.sent_cycle, self.cycle,
-                        m, self.pc[m], self.noc_recv_fifo[m].len(), self.data_expect);
-                    println!("STRAY_ACK core {} pipe {} last ack to core {} at {}", self.core_id, m, self.ack_to[m].0, self.ack_to[m].1); // AI debug [156]
-                    let _ = DUMP_REQ.compare_exchange(0, ((src_core as u64 + 1) << 8) | flit.src_ctx as u64, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed); // AI debug [158]
-                }
+            if let Some(d) = self.debug.as_mut() { // DRAEM_DEBUG_HIST: last delivery per data mailbox
+                if (flit.mailbox_id as usize) < 16 { d.mbox_last[flit.mailbox_id as usize] = (flit.origin_x, flit.origin_y, flit.value_to_send, self.cycle as u64); }
             }
             let _ = self.noc_recv_fifo[flit.mailbox_id as usize].push(flit.value_to_send);
             self.flits_received += 1;
@@ -1595,10 +1667,7 @@ impl Core {
 
         // Forward.
         let dir = self.route_direction(dest_x, dest_y).unwrap();
-        if !self.has_noc(dir) {
-            // Routing bug (e.g. flit headed off the edge). Silent — don't drop, don't pop.
-            return;
-        }
+        assert!(self.has_noc(dir), "core ({},{}): no link toward ({},{}) (mailbox {})", self.x_dim, self.y_dim, dest_x, dest_y, mailbox);
         if self.lane_full(dir, mailbox) {
             self.bump_congestion(dir);
             return;
@@ -1611,9 +1680,6 @@ impl Core {
 
 
 
-    pub fn give_far_dram(&mut self, dram_vec: Vec<Sender<LongDramRequest>>) {
-        self.dram_long_request = Some(dram_vec);
-    }
     pub fn give_far_dram_response(&mut self, dram_vec: Eater<LongDramOp>) {
         self.dram_long_response = Some(dram_vec);
     }
@@ -1632,63 +1698,28 @@ impl Core {
     pub fn get_stack(&self) -> usize {
         self.top_bits_dram_stack
     }
-    // AI debug [57]: called from main.rs when a core panics: per-context pc/membits and the faulting context's last 32 executed pcs
-    // AI debug [65]: (ctx_ownership, per-context pcs, runnable flags, is_branch from the SRAM header word at 0x38)
-    pub fn debug_hist(&self, c: usize, n: usize) -> String { (256 - n..256).map(|i| { let (p, cy) = self.pc_hist[c * 256 + ((self.pc_hist_idx[c] + i) & 255)]; format!("{:04X}@{}", p, cy) }).collect::<Vec<_>>().join(" ") } // AI [82]
-    pub fn debug_membits(&self, ctx: usize) -> u32 { self.memory_bits[ctx] } // AI [92]
-    pub fn debug_reg(&self, ctx: usize, r: usize) -> u32 { self.register_file[ctx * REGS_PER_CONTEXT + r] } // AI [79]
+    /// Context c's last n executed PCs as "pc@cycle" (needs DRAEM_DEBUG_HIST).
+    pub fn debug_hist(&self, c: usize, n: usize) -> String {
+        match &self.debug {
+            Some(d) => d.recent_pcs(c, n).iter().map(|(p, cy)| format!("{:04X}@{}", p, cy)).collect::<Vec<_>>().join(" "),
+            None => "(off: DRAEM_DEBUG_HIST=1)".to_string(),
+        }
+    }
+    pub fn debug_membits(&self, ctx: usize) -> u32 { self.memory_bits[ctx] }
+    pub fn debug_reg(&self, ctx: usize, r: usize) -> u32 { self.register_file[ctx * REGS_PER_CONTEXT + r] }
+    /// (ctx_ownership, per-context pcs, runnable flags, branch-image flag from the SRAM header word at 0x38), for end-of-run dumps.
     pub fn debug_state(&self) -> (i8, Vec<u16>, Vec<bool>, u32) {
         (self.ctx_ownership, self.pc.to_vec(), self.runnable.clone(), self.read_sram_word(&0x38u16))
     }
-    /// AI debug [158]: dump one context's recent PC history and registers, then trace its next 200 instructions (HS_TRACE).
-    pub fn hs_dump(&mut self, c: usize, why: &str) {
-        if HS_DUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 40 { return; }
-        let hist: Vec<String> = (192..256).map(|i| { let (p, cy) = self.pc_hist[c * 256 + ((self.pc_hist_idx[c] + i) & 255)]; format!("{:04X}@{}", p, cy) }).collect();
-        println!("HS_DUMP {} core {} ctx {} cycle {} isb {} pc 0x{:04X} membits {} runnable {} ctx_own {} | ack_recv 0x{:08X} left {} at {} | req_pending {} at {} word 0x{:08X}",
-            why, self.core_id, c, self.cycle, self.read_sram_word(&0x38u16), self.pc[c], self.memory_bits[c], self.runnable[c], self.ctx_ownership,
-            self.ack_recv[c].0, self.ack_recv[c].1, self.ack_recv[c].2, self.req_pending[c].0, self.req_pending[c].1, self.req_pending[c].2);
-        let regs: Vec<String> = (0..REGS_PER_CONTEXT).map(|r| format!("r{}={:08X}", r, self.register_file[c * REGS_PER_CONTEXT + r])).collect();
-        println!("HS_REGS core {} ctx {} {}", self.core_id, c, regs.join(" "));
-        println!("HS_HIST core {} ctx {} {}", self.core_id, c, hist.join(" "));
-        if !self.cyc_ring.is_empty() { // AI debug [159]: the whole core, cycle by cycle, oldest first. Token = ctx.pc (hex); '*' = no instruction issued.
-            //   One line per 64 cycles: 'HS_CYC core C from cycle X: tok tok ...' (runs of an identical token are written as tok xN).
-            let n = self.cyc_ring.len().min(self.cycle as usize);
-            let m = self.cyc_ring.len() - 1;
-            let start = self.cycle as usize - n;
-            let mut line = String::new();
-            let (mut prev, mut run) = (u32::MAX, 0usize);
-            let flush = |line: &mut String, prev: u32, run: usize| {
-                if run == 0 { return; }
-                let tok = if prev & (1 << 21) == 0 { "?".to_string() } else { format!("{}{:X}.{:04X}", if prev & (1 << 20) == 0 { "*" } else { "" }, (prev >> 16) & 0xF, prev & 0xFFFF) };
-                if run > 1 { line.push_str(&format!("{}x{} ", tok, run)); } else { line.push_str(&tok); line.push(' '); }
-            };
-            for i in 0..n {
-                let cyc = start + i;
-                let e = self.cyc_ring[cyc & m];
-                if e == prev { run += 1; } else { flush(&mut line, prev, run); prev = e; run = 1; }
-                if (i + 1) % 64 == 0 || i + 1 == n {
-                    flush(&mut line, prev, run); run = 0; prev = u32::MAX;
-                    println!("HS_CYC core {} from cycle {}: {}", self.core_id, cyc + 1 - (if (i + 1) % 64 == 0 { 64 } else { (i + 1) % 64 }), line.trim_end());
-                    line.clear();
-                }
-            }
-        }
-        self.trace_ctx = c;
-        self.trace_left = 200;
-    }
+    /// Called by main.rs when a core panics: per-context pcs and membits, plus (with DRAEM_DEBUG_HIST) the running context's last
+    /// 32 PCs and its data mailbox's last delivery.
     pub fn debug_dump(&self) {
         let c = self.context_in_progress;
         println!("CORE_DUMP core {} ctx {} pcs {:?} membits {:?}", self.core_id, c, self.pc, self.memory_bits);
-        let hist: Vec<String> = (224..256).map(|i| { let (p, cy) = self.pc_hist[c * 256 + ((self.pc_hist_idx[c] + i) & 255)]; format!("{:04X}@{}", p, cy) }).collect();
+        let d = match &self.debug { Some(d) => d, None => return };
+        let hist: Vec<String> = d.recent_pcs(c, 32).iter().map(|(p, cy)| format!("{:04X}@{}", p, cy)).collect();
         println!("CORE_DUMP_HIST core {} ctx {} {}", self.core_id, c, hist.join(" "));
-        let m = self.mbox_last[c & 15]; println!("CORE_DUMP_MBOX core {} ctx {} last data-mailbox flit: origin ({}, {}) = core {} value 0x{:08X} cycle {} fill {}", self.core_id, c, m.0, m.1, m.1 as u32 * 128 + m.0 as u32, m.2, m.3, self.noc_recv_fifo[c & 15].len()); // AI debug [123]
-        let p = c & 15; // AI debug [153]: last 8 deliveries to this context's data mailbox, oldest first
-        for i in 0..8 {
-            let r = self.mbox_ring[p * 8 + ((self.mbox_ring_idx[p] as usize + i) & 7)];
-            if r.arrived == 0 { continue; }
-            println!("CORE_DUMP_RING core {} pipe {} from core {} ctx {} {} pc 0x{:04X} value 0x{:08X} sent {} arrived {} expected {}", self.core_id, p, r.src_core, r.src_ctx, if r.src_isb != 0 { "branch" } else { "leaf" }, r.src_pc, r.value, r.sent, r.arrived, r.expected);
-        }
-        println!("CORE_DUMP_EXPECT core {} expect {:?}", self.core_id, self.data_expect);
+        let m = d.mbox_last[c & 15]; println!("CORE_DUMP_MBOX core {} ctx {} last data-mailbox flit: origin ({}, {}) = core {} value 0x{:08X} cycle {} fill {}", self.core_id, c, m.0, m.1, m.1 as u32 * (CORES_IN_X * CORES_IN_X_STACK) as u32 + m.0 as u32, m.2, m.3, self.noc_recv_fifo[c & 15].len()); // AI debug [123]
     }
     pub fn get_core_id(&self) -> u32 {
         self.core_id
@@ -1723,18 +1754,16 @@ impl Core {
         }
     }
     fn write_sram_byte(&mut self, byte: u8, address: &u16) {
-        if (*address as usize) < 0x2C && self.cycle > 300_000 && BOOT_CLOBBER_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 { println!("BOOT_CLOBBER core {} ctx {} pc {:04X} addr {} val {} cycle {}", self.core_id, self.context_in_progress, self.pc[self.context_in_progress], address, byte, self.cycle); } // AI [97]
         assert!(
-            *address as usize <= SRAM_SIZE,
+            (*address as usize) < SRAM_SIZE,
             "SRAM WRITE OUT OF BOUNDS, core: {}",
             self.core_id
         );
         self.sram[*address as usize] = byte;
     }
     fn write_sram_half(&mut self, half: u16, address: &u16) {
-        if (*address as usize) < 0x2C && self.cycle > 300_000 && BOOT_CLOBBER_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 { println!("BOOT_CLOBBER core {} ctx {} pc {:04X} addr {} val {} cycle {}", self.core_id, self.context_in_progress, self.pc[self.context_in_progress], address, half, self.cycle); } // AI [97]
         assert!(
-            *address as usize <= SRAM_SIZE,
+            *address as usize + 2 <= SRAM_SIZE,
             "SRAM WRITE OUT OF BOUNDS, core: {}",
             self.core_id
         );
@@ -1743,9 +1772,8 @@ impl Core {
         self.sram[*address as usize + 1] = ((half & 0xFF00) >> 8) as u8;
     }
     fn write_sram_word(&mut self, word: u32, address: &u16) {
-        if (*address as usize) < 0x2C && self.cycle > 300_000 && BOOT_CLOBBER_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 { println!("BOOT_CLOBBER core {} ctx {} pc {:04X} addr {} val {} cycle {}", self.core_id, self.context_in_progress, self.pc[self.context_in_progress], address, word, self.cycle); } // AI [97]
         assert!(
-            *address as usize <= SRAM_SIZE,
+            *address as usize + 4 <= SRAM_SIZE,
             "SRAM WRITE OUT OF BOUNDS, core: {}",
             self.core_id
         );
@@ -1761,18 +1789,22 @@ impl Core {
         self.sram[*address as usize + 1] = ((word & 0xFF00) >> 8) as u8;
         self.sram[*address as usize + 2] = ((word & 0xFF0000) >> 16) as u8;
         self.sram[*address as usize + 3] = ((word & 0xFF000000) >> 24) as u8;
-        // if *address < 2010 && *address > 2000 {
-        //     println!("Write to address: {} was successful", address);
-        // }
+    }
+    /// `N` SRAM bytes starting at `address`; panics (naming the PC) if they run past the end of SRAM. The message is built only
+    /// on failure.
+    #[inline]
+    fn sram_bytes<const N: usize>(&self, address: u16, what: &str) -> [u8; N] {
+        let i = address as usize;
+        match self.sram.get(i..i + N) {
+            Some(b) => b.try_into().unwrap(),
+            None => panic!("Failed to read SRAM {} at PC 0x{:08X}: bytes {}..{} are past the end of SRAM ({} bytes)", what, self.pc[self.context_in_progress], i, i + N, SRAM_SIZE),
+        }
     }
     pub fn read_sram_byte_unsigned(&self, address: &u16) -> u32 {
-        let index = *address as usize;
-        *self.sram.get(index).expect(&format!("Failed to read SRAM byte unsigned at PC 0x{:08X}, index out of bounds: tried to access index {} when SRAM size is {}", self.pc[self.context_in_progress], index, SRAM_SIZE)) as u32
+        self.sram_bytes::<1>(*address, "byte")[0] as u32
     }
-
     pub fn read_sram_byte_signed(&self, address: &u16) -> u32 {
-        let index = *address as usize;
-        ((*self.sram.get(index).expect(&format!("Failed to read SRAM byte signed at PC 0x{:08X}, index out of bounds: tried to access index {} when SRAM size is {}", self.pc[self.context_in_progress], index, SRAM_SIZE)) as i8) as i32) as u32
+        self.sram_bytes::<1>(*address, "byte")[0] as i8 as i32 as u32
     }
     pub fn read_sram_half_unsigned(&self, address: &u16) -> u32 {
         assert!(
@@ -1782,11 +1814,7 @@ impl Core {
             self.core_id,
             self.context_in_progress
         );
-        let index_low = *address as usize;
-        let index_high = index_low + 1;
-        let low_half = *self.sram.get(index_low).expect(&format!("Failed to read SRAM half unsigned at PC 0x{:08X}, index out of bounds (low byte): tried to access index {} when SRAM size is {}", self.pc[self.context_in_progress], index_low, SRAM_SIZE)) as u32;
-        let high_half = (*self.sram.get(index_high).expect(&format!("Failed to read SRAM half unsigned at PC 0x{:08X}, index out of bounds (high byte): tried to access index {} when SRAM size is {}", self.pc[self.context_in_progress], index_high, SRAM_SIZE)) as u32) << 8;
-        low_half | high_half
+        u16::from_le_bytes(self.sram_bytes::<2>(*address, "half")) as u32
     }
     pub fn read_sram_half_signed(&self, address: &u16) -> u32 {
         assert!(
@@ -1795,15 +1823,9 @@ impl Core {
             self.pc[self.context_in_progress],
             self.core_id
         );
-        let index_low = *address as usize;
-        let index_high = index_low + 1;
-        let lo = *self.sram.get(index_low).expect(&format!("Failed to read SRAM half signed at PC 0x{:08X}, index out of bounds (low byte): tried to access index {} when SRAM size is {}", self.pc[self.context_in_progress], index_low, SRAM_SIZE));
-        let hi = *self.sram.get(index_high).expect(&format!("Failed to read SRAM half signed at PC 0x{:08X}, index out of bounds (high byte): tried to access index {} when SRAM size is {}", self.pc[self.context_in_progress], index_high, SRAM_SIZE));
-
-        let val = u16::from_le_bytes([lo, hi]) as i16;
-        val as i32 as u32
+        u16::from_le_bytes(self.sram_bytes::<2>(*address, "half")) as i16 as i32 as u32
     }
-    /// AI [144] debug: could context c issue its next instruction this cycle? Schedulable (runnable, or the running / owning context), and the
+    /// Could context c issue its next instruction this cycle (for ready_hist)? Schedulable (runnable, or the running / owning context), and the
     /// operands (and, as the issue logic requires, the destination for WAW) are ready. A context spinning in a poll loop counts.
     fn ctx_can_issue(&self, c: usize) -> bool {
         // runnable is cleared for a getowner owner and is still false for context 0 during boot, yet both run: count them too
@@ -1848,26 +1870,25 @@ impl Core {
         mix(self.context_in_progress as u64);
         h
     }
-    pub fn ready_hist(&self) -> &[u64; 16] {
-        &self.ready_hist
+    pub fn ready_hist(&self) -> Option<&[u64; 16]> {
+        self.ready_hist.as_ref()
     }
 
     #[inline]
-    fn note_dram_pc(&self, addr: usize) { // AI [129] debug: who is hammering DRAM
+    /// Count a DRAM request from the current PC to the stack holding `addr` (StackStats::dram_pc).
+    fn note_dram_pc(&self, stats: &mut StackStats, addr: usize) {
+        if !self.monitor {
+            return;
+        }
         let isb = (self.read_sram_word(&0x38u16) != 0) as usize;
         let pcw = (self.pc[self.context_in_progress] as usize / 4) & 4095;
-        let tgt = (addr / DRAM_STACK_SIZE) & 7;
-        DRAM_PC_HIST.with(|h| {
-            let mut h = h.borrow_mut();
-            if h.is_empty() { h.resize(2 * 4096 * 8, 0); }
-            h[(isb * 4096 + pcw) * 8 + tgt] += 1;
-        });
+        stats.dram_pc[(isb * 4096 + pcw) * MAX_STACKS + phys_stack(addr)] += 1;
     }
 
     pub fn read_sram_word(&self, address: &u16) -> u32 {
         assert!(
             address & 0x3 == 0,
-            "WORD NOT ALIGNED! address = 0x{:04X} ({}), core_id: {}, ctx {}, pc 0x{:04X}, fetch_pc {:?}", // AI: added ctx/pc for debugging
+            "WORD NOT ALIGNED! address = 0x{:04X} ({}), core_id: {}, ctx {}, pc 0x{:04X}, fetch_pc {:?}",
             address,
             address,
             self.core_id,
@@ -1875,23 +1896,14 @@ impl Core {
             self.pc[self.context_in_progress],
             self.fetch_pc
         );
-        let index0 = *address as usize;
-        let index1 = index0 + 1;
-        let index2 = index0 + 2;
-        let index3 = index0 + 3;
-        let val = u32::from_le_bytes([
-            *self.sram.get(index0).expect(&format!("Failed to read SRAM word at PC 0x{:08X}, index out of bounds (byte 0): tried to access index {} when SRAM size is {}", self.pc[self.context_in_progress], index0, SRAM_SIZE)),
-            *self.sram.get(index1).expect(&format!("Failed to read SRAM word at PC 0x{:08X}, index out of bounds (byte 1): tried to access index {} when SRAM size is {}", self.pc[self.context_in_progress], index1, SRAM_SIZE)),
-            *self.sram.get(index2).expect(&format!("Failed to read SRAM word at PC 0x{:08X}, index out of bounds (byte 2): tried to access index {} when SRAM size is {}", self.pc[self.context_in_progress], index2, SRAM_SIZE)),
-            *self.sram.get(index3).expect(&format!("Failed to read SRAM word at PC 0x{:08X}, index out of bounds (byte 3): tried to access index {} when SRAM size is {}", self.pc[self.context_in_progress], index3, SRAM_SIZE)),
-        ]);
-        val
+        u32::from_le_bytes(self.sram_bytes::<4>(*address, "word"))
     }
 
     pub fn tick(
         &mut self,
         dram: &mut Vec<u32>,
-        mem: &mut crate::memory::MemSystem, // AI [128]: this stack's cache/DRAM timing model
+        mem: &mut MemSystem, // this stack's cache / DRAM timing model
+        stats: &mut StackStats,              // this stack's statistics
         cores_to_monitor: &Vec<u32>,
         context_to_monitor: &i32,
     ) {
@@ -1899,7 +1911,7 @@ impl Core {
             && self.fp_pipe.peek().unwrap().cycle_to_read <= self.cycle
         {
             let fp_stage = self.fp_pipe.pop().unwrap();
-            if fp_stage.register_index % REGS_PER_CONTEXT != REGS_PER_CONTEXT - 1 { self.register_file[fp_stage.register_index] = fp_stage.calculated_val; } // AI [80]: r15 is the read-only hardware id
+            if fp_stage.register_index % REGS_PER_CONTEXT != REGS_PER_CONTEXT - 1 { self.register_file[fp_stage.register_index] = fp_stage.calculated_val; } // r15 is the read-only hardware id
             self.register_ready[fp_stage.register_index] = true;
         }
 
@@ -1907,12 +1919,12 @@ impl Core {
             && self.div_seq.peek().unwrap().cycle_to_read <= self.cycle
         {
             let div_stage = self.div_seq.pop().unwrap();
-            if div_stage.register_index % REGS_PER_CONTEXT != REGS_PER_CONTEXT - 1 { self.register_file[div_stage.register_index] = div_stage.calculated_val; } // AI [80]
+            if div_stage.register_index % REGS_PER_CONTEXT != REGS_PER_CONTEXT - 1 { self.register_file[div_stage.register_index] = div_stage.calculated_val; } // r15 is read-only
             self.register_ready[div_stage.register_index] = true;
         }
 
-        // AI [128]: DRAM replies (close and far) arrive tagged with their register and the cycle they are due.
-        //   They can complete out of order now (cache hits vs misses); the WAW interlock [81] keeps one reply in flight per register.
+        // DRAM replies (close and far) arrive tagged with their register and the cycle they are due. They can complete out of
+        // order (cache hits vs misses); the write-after-write interlock below keeps one reply in flight per register.
         if let Some(resp) = self.dram_long_response.as_mut() {
             while let Some(op) = resp.pop() {
                 self.dram_pending.push(op);
@@ -1925,7 +1937,7 @@ impl Core {
                 let idx = op.register_index;
                 if idx % REGS_PER_CONTEXT != REGS_PER_CONTEXT - 1 {
                     assert!(!self.register_ready[idx], "DRAM REPLY FOR A REGISTER NOT WAITING ON ONE: core {} reg {} cycle {}", self.core_id, idx, self.cycle);
-                    self.register_file[idx] = op.calculated_val; // AI [80]: r15 is the read-only hardware id
+                    self.register_file[idx] = op.calculated_val; // r15 is the read-only hardware id
                 }
                 self.register_ready[idx] = true;
             } else {
@@ -1935,9 +1947,9 @@ impl Core {
 
         self.cycle_noc();
 
-        if self.cycle % READY_SAMPLE == 0 { // AI [144] debug: how many worker contexts could issue (context 15 = the interrupt loop, left out)
+        if self.ready_hist.is_some() && self.cycle % READY_SAMPLE == 0 { // how many worker contexts could issue (context 15, the interrupt loop, left out)
             let n = (0..15).filter(|&c| self.ctx_can_issue(c)).count();
-            self.ready_hist[n] += 1;
+            if let Some(h) = self.ready_hist.as_mut() { h[n] += 1; }
         }
 
         let mut flush = false;
@@ -1949,13 +1961,13 @@ impl Core {
                 0 => {}
                 1 => {
                     switch_ctx = !self.register_ready
-                        [instruction_to_execute.sr1 + self.context_in_progress * REGS_PER_CONTEXT];
+                        [self.reg_idx(instruction_to_execute.sr1)];
                 }
                 2 => {
                     let sr1_ready = self.register_ready
-                        [instruction_to_execute.sr1 + self.context_in_progress * REGS_PER_CONTEXT];
+                        [self.reg_idx(instruction_to_execute.sr1)];
                     let sr2_ready = self.register_ready
-                        [instruction_to_execute.sr2 + self.context_in_progress * REGS_PER_CONTEXT];
+                        [self.reg_idx(instruction_to_execute.sr2)];
                     switch_ctx = !(sr1_ready && sr2_ready);
                 }
                 _ => panic!("INVALID NUMBER OF SOURCE REGISTERS"),
@@ -1974,21 +1986,19 @@ impl Core {
             | Operation::BranchNe = instruction_to_execute.operation
             {
                 let dr_ready = self.register_ready
-                    [instruction_to_execute.dr + self.context_in_progress * REGS_PER_CONTEXT];
+                    [self.reg_idx(instruction_to_execute.dr)];
                 if !dr_ready {
                     switch_ctx = true;
                 }
             } else if instruction_to_execute.dr != REGS_PER_CONTEXT - 1
-                && !self.register_ready[instruction_to_execute.dr + self.context_in_progress * REGS_PER_CONTEXT]
+                && !self.register_ready[self.reg_idx(instruction_to_execute.dr)]
             {
-                // AI [81]: write-after-write interlock. An instruction that writes a register with a long-latency (DRAM/div/fp) result
-                //   still in flight must wait, or that late result overwrites the newer value (run 47: the pool head mask in r4 was
-                //   overwritten by a far atomadd reply, so consumers waited on duplicate slots while 749 ready slots were never taken).
+                // Write-after-write interlock: an instruction that writes a register whose long-latency (DRAM / div / fp) result is
+                // still in flight must wait, or that late result would overwrite the newer value.
                 switch_ctx = true;
             }
             if let Operation::Div | Operation::Mod = instruction_to_execute.operation {
                 if !self.div_seq.is_empty() {
-                    // println!("DIV BUSY RN BBY");
                     switch_ctx = true;
                 }
             }
@@ -1998,70 +2008,21 @@ impl Core {
             );
 
             if !switch_ctx {
-                { // AI debug [85]: count leaf triangle hits and branch COMPLETE_RAY hits (PCs set by main.rs)
+                { // triangle-hit counts and the per-PC execution count (StackStats)
                     let pcv = self.pc[self.context_in_progress] as u32;
-                    if pcv == DESCEND_PC.load(std::sync::atomic::Ordering::Relaxed) && self.read_sram_word(&0x38u16) == 0 { // AI [104]: leaf descends to a null child?
-                        let b = self.context_in_progress * REGS_PER_CONTEXT;
-                        let r1 = self.register_file[b + 1] as u16;
-                        if self.read_sram_half_unsigned(&r1.wrapping_add(24)) == 0xFFFF && DESCEND_NULL_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-                            let regs: Vec<String> = (0..16).map(|r| format!("{:X}", self.register_file[b + r])).collect();
-                            let r0 = self.register_file[b] as u16;
-                            let ray: Vec<String> = (0..16).map(|w| format!("{:X}", self.read_sram_word(&r0.wrapping_add(4 * w)))).collect();
-                            let nodeb = r1.wrapping_sub(24) & !1;
-                            let node: Vec<String> = (0..12).map(|w| format!("{:X}", self.read_sram_word(&(r1.wrapping_sub(r1 & 2)).wrapping_add(4 * w)))).collect();
-                            let _ = nodeb;
-                            println!("DESCEND_NULL core {} ctx {} cycle {} regs {} ray {} node@{:X} {}", self.core_id, self.context_in_progress, self.cycle, regs.join(" "), ray.join(" "), r1 & !2, node.join(" "));
-                        }
-                    }
-                    for w in 0..6 { if pcv == NOC_WATCH_PC[w].load(std::sync::atomic::Ordering::Relaxed) && ((self.read_sram_word(&0x38u16) != 0) == (w < 3)) { NOC_WATCH_N[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed); } } // AI [102]
-                    for w in 0..4 { if pcv == LEAF_WATCH_PC[w].load(std::sync::atomic::Ordering::Relaxed) && self.read_sram_word(&0x38u16) == 0 { LEAF_WATCH_N[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed); } } // AI [86]
-                    if pcv == LEAF_HIT_PC.load(std::sync::atomic::Ordering::Relaxed) || pcv == BRANCH_HIT_PC.load(std::sync::atomic::Ordering::Relaxed) {
-                        let isb = self.read_sram_word(&0x38u16) != 0;
-                        if !isb && pcv == LEAF_HIT_PC.load(std::sync::atomic::Ordering::Relaxed) { LEAF_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-                        if isb && pcv == BRANCH_HIT_PC.load(std::sync::atomic::Ordering::Relaxed) { BRANCH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+                    let isb = self.read_sram_word(&0x38u16) != 0;
+                    if !isb && pcv == stats.leaf_hit_pc { stats.leaf_hits += 1; }
+                    if isb && pcv == stats.branch_hit_pc { stats.branch_hits += 1; }
+                    if self.monitor {
+                        stats.pc_exec[(isb as usize) * 4096 + ((pcv as usize / 4) & 4095)] += 1;
                     }
                 }
-                { // AI [132] debug: execution count per PC (ray-path statistics: NoC vs DRAM forwards, bounce / shadow rays)
-                    let isb = (self.read_sram_word(&0x38u16) != 0) as usize;
-                    let pcw = (self.pc[self.context_in_progress] as usize / 4) & 4095;
-                    PC_EXEC_HIST.with(|h| {
-                        let mut h = h.borrow_mut();
-                        if h.is_empty() { h.resize(2 * 4096, 0); }
-                        h[isb * 4096 + pcw] += 1;
-                    });
-                }
-                { // AI debug [44]
+                if let Some(d) = self.debug.as_mut() { // recent-PC history (DRAEM_DEBUG_HIST)
                     let c = self.context_in_progress;
-                    let k = self.pc_hist_idx[c];
-                    self.pc_hist[c * 256 + k] = (self.pc[c], self.cycle as u32);
-                    self.pc_hist_idx[c] = (k + 1) & 255;
-                    self.cyc_rec = (self.pc[c] as u32) | ((c as u32) << 16) | (1 << 20) | (1 << 21); // AI debug [159]
-                    if self.trace_left > 0 && self.trace_ctx == c { // AI debug [158]
-                        self.trace_left -= 1;
-                        let rf = |r: usize| self.register_file[c * REGS_PER_CONTEXT + r];
-                        println!("HS_TRACE core {} ctx {} pc 0x{:04X} cycle {} r8 {:08X} r9 {:08X} r10 {:08X} r12 {:08X} r14 {:08X}", self.core_id, c, self.pc[c], self.cycle, rf(8), rf(9), rf(10), rf(12), rf(14));
-                    }
+                    d.record_pc(c, self.pc[c], self.cycle as u32);
                 }
-                if self.pc[self.context_in_progress] == 0 && self.cycle > 1000 { // AI debug [53]: a core rebooting through the bootloader = a clone
-                    println!("CLONE_REBOOT core {} ctx {} cycle {}", self.core_id, self.context_in_progress, self.cycle);
-                    { // AI debug [153]: data still owed or queued at a reboot lands in the new image's mailboxes
-                        let fills: Vec<usize> = (0..16).map(|m| self.noc_recv_fifo[m].len()).collect();
-                        if (self.data_expect.iter().any(|&e| e != 0) || fills.iter().any(|&f| f != 0)) && REBOOT_STATE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2000 {
-                            println!("REBOOT_STATE core {} cycle {} expect {:?} fill {:?}", self.core_id, self.cycle, self.data_expect, fills);
-                        }
-                    }
-                }
-                let mut core_in_list = false;
-                for i in cores_to_monitor {
-                    if self.core_id == *i {
-                        core_in_list = true;
-                    }
-                }
-                if debug_on()
-                    && (core_in_list || cores_to_monitor.len() == 0)
-                    && (*context_to_monitor == self.context_in_progress as i32
-                        || *context_to_monitor < 0)
-                {
+                let tracing = self.tracing(cores_to_monitor, *context_to_monitor); // per-instruction trace lines for this core / context
+                if tracing {
                     println!(
                         "Core {} executing instruction x{:08X} ({:?}) at PC 0x{:08X} in context {} at cycle: {}, dr: {}, pre-dr_val: {}, sr1: {}, sr1_val: {}, is_imm: {}, sr2: {}, sr2_val: {},imm_val: {}",
                         self.core_id,
@@ -2071,43 +2032,23 @@ impl Core {
                         self.context_in_progress,
                         self.cycle,
                         instruction_to_execute.dr,
-                        self.register_file
-                            [self.context_in_progress * CTX_CNT + instruction_to_execute.dr],
+                        self.reg(instruction_to_execute.dr),
                         instruction_to_execute.sr1,
-                        self.register_file
-                            [self.context_in_progress * CTX_CNT + instruction_to_execute.sr1],
+                        self.reg(instruction_to_execute.sr1),
                         instruction_to_execute.imm_1,
                         instruction_to_execute.sr2,
-                        self.register_file
-                            [self.context_in_progress * CTX_CNT + instruction_to_execute.sr2],
+                        self.reg(instruction_to_execute.sr2),
                         instruction_to_execute.imm_0
                     );
-                    io::stdout().flush().unwrap();
                 }
                 match instruction_to_execute.operation {
                     Operation::Add => {
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as i16 as i32 as u32
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
-                        self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT] =
-                            ((self.register_file[instruction_to_execute.sr1
-                                + self.context_in_progress * REGS_PER_CONTEXT]
-                                as i32)
-                                .wrapping_add(sr2_val as i32)) as u32;
-                        if debug_on()
-                            && (core_in_list || cores_to_monitor.is_empty())
-                            && (*context_to_monitor == self.context_in_progress as i32
-                                || *context_to_monitor < 0)
-                        {
-                            if self.pc[self.context_in_progress] == 0x1D74 {
-                                println!("STACK NEW: {}", self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT]);
-                            }
-                        }
+                        self.set_reg(instruction_to_execute.dr, ((self.reg(instruction_to_execute.sr1) as i32).wrapping_add(sr2_val as i32)) as u32);
                         self.pc[self.context_in_progress] += 4;
 
                     }
@@ -2115,117 +2056,70 @@ impl Core {
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as i16 as i32 as u32
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
                         let result = if instruction_to_execute.is_imm {
                             (sr2_val as i32).wrapping_sub(
-                                self.register_file[instruction_to_execute.sr1
-                                    + self.context_in_progress * REGS_PER_CONTEXT]
-                                    as i32,
+                                self.reg(instruction_to_execute.sr1) as i32,
                             ) as u32
                         } else {
-                            ((self.register_file[instruction_to_execute.sr1
-                                + self.context_in_progress * REGS_PER_CONTEXT]
-                                as i32)
-                                .wrapping_sub(sr2_val as i32)) as u32
+                            ((self.reg(instruction_to_execute.sr1) as i32).wrapping_sub(sr2_val as i32)) as u32
                         };
-                        self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT] = result;
+                        self.set_reg(instruction_to_execute.dr, result);
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::And => {
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as i16 as i32 as u32
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
-                        self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT] = self.register_file
-                            [instruction_to_execute.sr1
-                                + self.context_in_progress * REGS_PER_CONTEXT]
-                            & sr2_val;
+                        self.set_reg(instruction_to_execute.dr, self.reg(instruction_to_execute.sr1) & sr2_val);
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::Or => {
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as i16 as i32 as u32
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
-                        self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT] = self.register_file
-                            [instruction_to_execute.sr1
-                                + self.context_in_progress * REGS_PER_CONTEXT]
-                            | sr2_val;
+                        self.set_reg(instruction_to_execute.dr, self.reg(instruction_to_execute.sr1) | sr2_val);
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::Xor => {
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as i16 as i32 as u32
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
-                        self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT] = self.register_file
-                            [instruction_to_execute.sr1
-                                + self.context_in_progress * REGS_PER_CONTEXT]
-                            ^ sr2_val;
+                        self.set_reg(instruction_to_execute.dr, self.reg(instruction_to_execute.sr1) ^ sr2_val);
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::Sll => {
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
-                        self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT] = self.register_file
-                            [instruction_to_execute.sr1
-                                + self.context_in_progress * REGS_PER_CONTEXT]
-                            << sr2_val;
+                        self.set_reg(instruction_to_execute.dr, self.reg(instruction_to_execute.sr1) << sr2_val);
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::Srl => {
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
-                        self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT] = self.register_file
-                            [instruction_to_execute.sr1
-                                + self.context_in_progress * REGS_PER_CONTEXT]
-                            >> sr2_val;
-                        if debug_on()
-                            && (core_in_list || cores_to_monitor.len() == 0)
-                            && (*context_to_monitor == self.context_in_progress as i32
-                                || *context_to_monitor < 0)
-                        {
-                            if 0x1698 == self.pc[self.context_in_progress] {
-                                println!("Node ID taken ALEX: {}", self.register_file[11]);
-                            }
-                        }
+                        self.set_reg(instruction_to_execute.dr, self.reg(instruction_to_execute.sr1) >> sr2_val);
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::Sra => {
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
-                        self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT] =
-                            ((self.register_file[instruction_to_execute.sr1
-                                + self.context_in_progress * REGS_PER_CONTEXT]
-                                as i32)
-                                >> sr2_val) as u32;
+                        self.set_reg(instruction_to_execute.dr, ((self.reg(instruction_to_execute.sr1) as i32) >> sr2_val) as u32);
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::Mul => {
@@ -2233,100 +2127,71 @@ impl Core {
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as i16 as i32 as u32
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
-                        let mul_result = self.register_file[instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT]
-                            .wrapping_mul(sr2_val);
+                        let mul_result = self.reg(instruction_to_execute.sr1).wrapping_mul(sr2_val);
                         assert!(!self.fp_pipe.is_full(), "FP PIPE IS FULL");
                         let mul_pipe_stage: PipelineStage = PipelineStage {
                             cycle_to_read: self.cycle + FP_PIPE_STAGES as u64,
                             calculated_val: mul_result,
-                            register_index: instruction_to_execute.dr
-                                + self.context_in_progress * REGS_PER_CONTEXT,
+                            register_index: self.reg_idx(instruction_to_execute.dr),
                         };
                         let _ = self.fp_pipe.push(mul_pipe_stage);
                         self.pc[self.context_in_progress] += 4;
-                        if self.core_id == 0 && instruction_to_execute.imm_1 == 0 {
-                            println!(
-                                "MUL RESULT: {}, context: {}",
-                                mul_result as i32, self.context_in_progress
-                            );
-                        }
                     }
                     Operation::Div => {
                         long_latency_op = true;
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as i16 as i32 as u32
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
-                        let div_result = self.register_file[instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT]
-                            / sr2_val;
+                        let div_result = self.reg(instruction_to_execute.sr1) / sr2_val;
                         let div_pipe_stage: PipelineStage = PipelineStage {
                             cycle_to_read: self.cycle + DIV_LATENCY as u64,
                             calculated_val: div_result,
-                            register_index: instruction_to_execute.dr
-                                + self.context_in_progress * REGS_PER_CONTEXT,
+                            register_index: self.reg_idx(instruction_to_execute.dr),
                         };
-                        if self.div_seq.is_full() {
-                            switch_ctx = true;
-                            println!("DIV BUSY RN @ Core {}, context {}", self.core_id, self.context_in_progress);
-                        } else {
-                            let _ = self.div_seq.push(div_pipe_stage);
-                            self.pc[self.context_in_progress] += 4;
-                        }
+                        // the issue check above switched context if the divider was busy
+                        assert!(self.div_seq.push(div_pipe_stage).is_ok(), "DIVIDER BUSY");
+                        self.pc[self.context_in_progress] += 4;
                     }
                     Operation::Mod => {
                         long_latency_op = true;
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as i16 as i32 as u32
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
-                        let div_result = self.register_file[instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT]
-                            % sr2_val;
+                        let div_result = self.reg(instruction_to_execute.sr1) % sr2_val;
                         let div_pipe_stage: PipelineStage = PipelineStage {
                             cycle_to_read: self.cycle + DIV_LATENCY as u64,
                             calculated_val: div_result,
-                            register_index: instruction_to_execute.dr
-                                + self.context_in_progress * REGS_PER_CONTEXT,
+                            register_index: self.reg_idx(instruction_to_execute.dr),
                         };
-                        if self.div_seq.is_full() {
-                            switch_ctx = true;
-                            println!("MOD BUSY RN @ Core {}, context {}", self.core_id, self.context_in_progress);
-                        } else {
-                            let _ = self.div_seq.push(div_pipe_stage);
-                            self.pc[self.context_in_progress] += 4;
-                        }
+                        // the issue check above switched context if the divider was busy
+                        assert!(self.div_seq.push(div_pipe_stage).is_ok(), "DIVIDER BUSY");
+                        self.pc[self.context_in_progress] += 4;
                     }
                     Operation::FPAdd => {
                         long_latency_op = true;
 
-                        let idx1 = instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT;
-                        let idx2 = instruction_to_execute.sr2
-                            + self.context_in_progress * REGS_PER_CONTEXT;
+                        let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
                         let fpadd_result = match instruction_to_execute.fp_type {
                             FpType::Fp32 => {
-                                let a = f32::from_bits(self.register_file[idx1]);
-                                let b = f32::from_bits(self.register_file[idx2]);
+                                let a = f32::from_bits(r1);
+                                let b = f32::from_bits(r2);
                                 (a + b).to_bits()
                             }
                             FpType::Fp16 => {
-                                let a = f16::from_bits(self.register_file[idx1] as u16);
-                                let b = f16::from_bits(self.register_file[idx2] as u16);
+                                let a = f16::from_bits(r1 as u16);
+                                let b = f16::from_bits(r2 as u16);
                                 (a + b).to_bits() as u32
                             }
                             FpType::Fp8 => {
-                                let a = self.register_file[idx1] as u8;
-                                let b = self.register_file[idx2] as u8;
+                                let a = r1 as u8;
+                                let b = r2 as u8;
                                 fp8_add(a, b) as u32
                             }
                         };
@@ -2336,8 +2201,7 @@ impl Core {
                         let fpadd_pipe_stage: PipelineStage = PipelineStage {
                             cycle_to_read: self.cycle + FP_PIPE_STAGES as u64,
                             calculated_val: fpadd_result,
-                            register_index: instruction_to_execute.dr
-                                + self.context_in_progress * REGS_PER_CONTEXT,
+                            register_index: self.reg_idx(instruction_to_execute.dr),
                         };
 
                         let _ = self.fp_pipe.push(fpadd_pipe_stage);
@@ -2346,25 +2210,22 @@ impl Core {
                     Operation::FPMul => {
                         long_latency_op = true;
 
-                        let idx1 = instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT;
-                        let idx2 = instruction_to_execute.sr2
-                            + self.context_in_progress * REGS_PER_CONTEXT;
+                        let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
                         let fpmul_result = match instruction_to_execute.fp_type {
                             FpType::Fp32 => {
-                                let a = f32::from_bits(self.register_file[idx1]);
-                                let b = f32::from_bits(self.register_file[idx2]);
+                                let a = f32::from_bits(r1);
+                                let b = f32::from_bits(r2);
                                 (a * b).to_bits()
                             }
                             FpType::Fp16 => {
-                                let a = f16::from_bits(self.register_file[idx1] as u16);
-                                let b = f16::from_bits(self.register_file[idx2] as u16);
+                                let a = f16::from_bits(r1 as u16);
+                                let b = f16::from_bits(r2 as u16);
                                 (a * b).to_bits() as u32
                             }
                             FpType::Fp8 => {
-                                let a = self.register_file[idx1] as u8;
-                                let b = self.register_file[idx2] as u8;
+                                let a = r1 as u8;
+                                let b = r2 as u8;
                                 fp8_mul(a, b) as u32
                             }
                         };
@@ -2374,8 +2235,7 @@ impl Core {
                         let fpmul_pipe_stage: PipelineStage = PipelineStage {
                             cycle_to_read: self.cycle + FP_PIPE_STAGES as u64,
                             calculated_val: fpmul_result,
-                            register_index: instruction_to_execute.dr
-                                + self.context_in_progress * REGS_PER_CONTEXT,
+                            register_index: self.reg_idx(instruction_to_execute.dr),
                         };
 
                         let _ = self.fp_pipe.push(fpmul_pipe_stage);
@@ -2384,25 +2244,22 @@ impl Core {
                     Operation::FPSub => {
                         long_latency_op = true;
 
-                        let idx1 = instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT;
-                        let idx2 = instruction_to_execute.sr2
-                            + self.context_in_progress * REGS_PER_CONTEXT;
+                        let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
                         let fpsub_result = match instruction_to_execute.fp_type {
                             FpType::Fp32 => {
-                                let a = f32::from_bits(self.register_file[idx1]);
-                                let b = f32::from_bits(self.register_file[idx2]);
+                                let a = f32::from_bits(r1);
+                                let b = f32::from_bits(r2);
                                 (a - b).to_bits()
                             }
                             FpType::Fp16 => {
-                                let a = f16::from_bits(self.register_file[idx1] as u16);
-                                let b = f16::from_bits(self.register_file[idx2] as u16);
+                                let a = f16::from_bits(r1 as u16);
+                                let b = f16::from_bits(r2 as u16);
                                 (a - b).to_bits() as u32
                             }
                             FpType::Fp8 => {
-                                let a = self.register_file[idx1] as u8;
-                                let b = self.register_file[idx2] as u8;
+                                let a = r1 as u8;
+                                let b = r2 as u8;
                                 fp8_sub(a, b) as u32
                             }
                         };
@@ -2412,23 +2269,19 @@ impl Core {
                         let fpsub_pipe_stage: PipelineStage = PipelineStage {
                             cycle_to_read: self.cycle + FP_PIPE_STAGES as u64,
                             calculated_val: fpsub_result,
-                            register_index: instruction_to_execute.dr
-                                + self.context_in_progress * REGS_PER_CONTEXT,
+                            register_index: self.reg_idx(instruction_to_execute.dr),
                         };
 
                         let _ = self.fp_pipe.push(fpsub_pipe_stage);
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::FPMac => {
-                        let idx1 = instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT;
-                        let idx2 = instruction_to_execute.sr2
-                            + self.context_in_progress * REGS_PER_CONTEXT;
+                        let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
                         let fpmac_result = match instruction_to_execute.fp_type {
                             FpType::Fp32 => {
-                                let a = f32::from_bits(self.register_file[idx1]);
-                                let b = f32::from_bits(self.register_file[idx2]);
+                                let a = f32::from_bits(r1);
+                                let b = f32::from_bits(r2);
                                 (a * b
                                     + f32::from_bits(
                                         self.fp_accumulation[self.context_in_progress],
@@ -2436,15 +2289,15 @@ impl Core {
                                 .to_bits()
                             }
                             FpType::Fp16 => {
-                                let a = f32::from(f16::from_bits(self.register_file[idx1] as u16));
-                                let b = f32::from(f16::from_bits(self.register_file[idx2] as u16));
+                                let a = f32::from(f16::from_bits(r1 as u16));
+                                let b = f32::from(f16::from_bits(r2 as u16));
                                 let acc =
                                     f32::from_bits(self.fp_accumulation[self.context_in_progress]);
                                 (a * b + acc).to_bits()
                             }
                             FpType::Fp8 => {
-                                let a = Fp8E4M3::from_bits(self.register_file[idx1] as u8).to_f32();
-                                let b = Fp8E4M3::from_bits(self.register_file[idx2] as u8).to_f32();
+                                let a = Fp8E4M3::from_bits(r1 as u8).to_f32();
+                                let b = Fp8E4M3::from_bits(r2 as u8).to_f32();
                                 let acc =
                                     f32::from_bits(self.fp_accumulation[self.context_in_progress]);
 
@@ -2458,15 +2311,12 @@ impl Core {
                     Operation::FPEQ => {
                         long_latency_op = true;
 
-                        let idx1 = instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT;
-                        let idx2 = instruction_to_execute.sr2
-                            + self.context_in_progress * REGS_PER_CONTEXT;
+                        let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
                         let fpeq_result = match instruction_to_execute.fp_type {
                             FpType::Fp32 => {
-                                let a = f32::from_bits(self.register_file[idx1]);
-                                let b = f32::from_bits(self.register_file[idx2]);
+                                let a = f32::from_bits(r1);
+                                let b = f32::from_bits(r2);
 
                                 if a.is_nan() || b.is_nan() {
                                     0
@@ -2478,8 +2328,8 @@ impl Core {
                             }
 
                             FpType::Fp16 => {
-                                let a = f32::from(f16::from_bits(self.register_file[idx1] as u16));
-                                let b = f32::from(f16::from_bits(self.register_file[idx2] as u16));
+                                let a = f32::from(f16::from_bits(r1 as u16));
+                                let b = f32::from(f16::from_bits(r2 as u16));
 
                                 if a.is_nan() || b.is_nan() {
                                     0
@@ -2491,8 +2341,8 @@ impl Core {
                             }
 
                             FpType::Fp8 => {
-                                let a = Fp8E4M3::from_bits(self.register_file[idx1] as u8).to_f32();
-                                let b = Fp8E4M3::from_bits(self.register_file[idx2] as u8).to_f32();
+                                let a = Fp8E4M3::from_bits(r1 as u8).to_f32();
+                                let b = Fp8E4M3::from_bits(r2 as u8).to_f32();
 
                                 if a.is_nan() || b.is_nan() {
                                     0
@@ -2509,23 +2359,19 @@ impl Core {
                         let _ = self.fp_pipe.push(PipelineStage {
                             cycle_to_read: self.cycle + FP_PIPE_STAGES as u64,
                             calculated_val: fpeq_result,
-                            register_index: instruction_to_execute.dr
-                                + self.context_in_progress * REGS_PER_CONTEXT,
+                            register_index: self.reg_idx(instruction_to_execute.dr),
                         });
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::FPLT => {
                         long_latency_op = true;
 
-                        let idx1 = instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT;
-                        let idx2 = instruction_to_execute.sr2
-                            + self.context_in_progress * REGS_PER_CONTEXT;
+                        let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
                         let fplt_result = match instruction_to_execute.fp_type {
                             FpType::Fp32 => {
-                                let a = f32::from_bits(self.register_file[idx1]);
-                                let b = f32::from_bits(self.register_file[idx2]);
+                                let a = f32::from_bits(r1);
+                                let b = f32::from_bits(r2);
 
                                 if a.is_nan() || b.is_nan() {
                                     0
@@ -2537,8 +2383,8 @@ impl Core {
                             }
 
                             FpType::Fp16 => {
-                                let a = f32::from(f16::from_bits(self.register_file[idx1] as u16));
-                                let b = f32::from(f16::from_bits(self.register_file[idx2] as u16));
+                                let a = f32::from(f16::from_bits(r1 as u16));
+                                let b = f32::from(f16::from_bits(r2 as u16));
 
                                 if a.is_nan() || b.is_nan() {
                                     0
@@ -2550,8 +2396,8 @@ impl Core {
                             }
 
                             FpType::Fp8 => {
-                                let a = Fp8E4M3::from_bits(self.register_file[idx1] as u8).to_f32();
-                                let b = Fp8E4M3::from_bits(self.register_file[idx2] as u8).to_f32();
+                                let a = Fp8E4M3::from_bits(r1 as u8).to_f32();
+                                let b = Fp8E4M3::from_bits(r2 as u8).to_f32();
 
                                 if a.is_nan() || b.is_nan() {
                                     0
@@ -2568,14 +2414,12 @@ impl Core {
                         let _ = self.fp_pipe.push(PipelineStage {
                             cycle_to_read: self.cycle + FP_PIPE_STAGES as u64,
                             calculated_val: fplt_result,
-                            register_index: instruction_to_execute.dr
-                                + self.context_in_progress * REGS_PER_CONTEXT,
+                            register_index: self.reg_idx(instruction_to_execute.dr),
                         });
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::FPSetAccumulator => {
-                        let register = self.register_file[instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT];
+                        let register = self.reg(instruction_to_execute.sr1);
                         let value_to_set = match instruction_to_execute.fp_type {
                             FpType::Fp32 => register,
                             FpType::Fp16 => f32::from(f16::from_bits(register as u16)).to_bits(),
@@ -2600,21 +2444,17 @@ impl Core {
                         let _ = self.fp_pipe.push(PipelineStage {
                             cycle_to_read: self.cycle + FP_PIPE_STAGES as u64,
                             calculated_val: accumulated_value,
-                            register_index: instruction_to_execute.dr
-                                + self.context_in_progress * REGS_PER_CONTEXT,
+                            register_index: self.reg_idx(instruction_to_execute.dr),
                         });
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::FPMinMax => {
-                        let idx1 = instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT;
-                        let idx2 = instruction_to_execute.sr2
-                            + self.context_in_progress * REGS_PER_CONTEXT;
+                        let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
                         let fpminmax_result = match instruction_to_execute.fp_type {
                             FpType::Fp32 => {
-                                let a = f32::from_bits(self.register_file[idx1]);
-                                let b = f32::from_bits(self.register_file[idx2]);
+                                let a = f32::from_bits(r1);
+                                let b = f32::from_bits(r2);
 
                                 (match (a < b) == (instruction_to_execute.imm_1 == 0) {
                                     true => a,
@@ -2623,8 +2463,8 @@ impl Core {
                                 .to_bits()
                             }
                             FpType::Fp16 => {
-                                let a = f32::from(f16::from_bits(self.register_file[idx1] as u16));
-                                let b = f32::from(f16::from_bits(self.register_file[idx2] as u16));
+                                let a = f32::from(f16::from_bits(r1 as u16));
+                                let b = f32::from(f16::from_bits(r2 as u16));
                                 (match (a < b) == (instruction_to_execute.imm_1 == 0) {
                                     true => a,
                                     false => b,
@@ -2632,8 +2472,8 @@ impl Core {
                                 .to_bits()
                             }
                             FpType::Fp8 => {
-                                let a = Fp8E4M3::from_bits(self.register_file[idx1] as u8).to_f32();
-                                let b = Fp8E4M3::from_bits(self.register_file[idx2] as u8).to_f32();
+                                let a = Fp8E4M3::from_bits(r1 as u8).to_f32();
+                                let b = Fp8E4M3::from_bits(r2 as u8).to_f32();
                                 (match (a < b) == (instruction_to_execute.imm_1 == 0) {
                                     true => a,
                                     false => b,
@@ -2647,24 +2487,17 @@ impl Core {
                         let fpminmax_pipe_stage: PipelineStage = PipelineStage {
                             cycle_to_read: self.cycle + FP_PIPE_STAGES as u64,
                             calculated_val: fpminmax_result,
-                            register_index: instruction_to_execute.dr
-                                + self.context_in_progress * REGS_PER_CONTEXT,
+                            register_index: self.reg_idx(instruction_to_execute.dr),
                         };
 
                         let _ = self.fp_pipe.push(fpminmax_pipe_stage);
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::StoreByte => {
-                        let byte = self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT]
-                            as u8;
+                        let byte = self.reg(instruction_to_execute.dr) as u8;
                         if instruction_to_execute.is_imm {
                             self.write_sram_byte(byte, &(instruction_to_execute.imm_0 as u16));
-                            if debug_on()
-                                && (core_in_list || cores_to_monitor.len() == 0)
-                                && (*context_to_monitor == self.context_in_progress as i32
-                                    || *context_to_monitor < 0)
-                            {
+                            if tracing {
                                 println!(
                                     "Local Write to {:0x} - Value: {}",
                                     &(instruction_to_execute.imm_0),
@@ -2672,67 +2505,38 @@ impl Core {
                                 );
                             }
                         } else {
-                            let address = (self.register_file[instruction_to_execute.sr1
-                                + self.context_in_progress * REGS_PER_CONTEXT]
-                                as u32
-                                + instruction_to_execute.imm_0)
-                                as u16;
+                            let address = (self.reg(instruction_to_execute.sr1) as u32 + instruction_to_execute.imm_0) as u16;
                             self.write_sram_byte(byte, &address);
-                            if debug_on()
-                                && (core_in_list || cores_to_monitor.len() == 0)
-                                && (*context_to_monitor == self.context_in_progress as i32
-                                    || *context_to_monitor < 0)
-                            {
+                            if tracing {
                                 println!("Local Write to {:0x} - Value: {}", address, byte);
                             }
                         }
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::StoreHalf => {
-                        let half = self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT]
-                            as u16;
+                        let half = self.reg(instruction_to_execute.dr) as u16;
                         let address = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as u16
                         } else {
-                            (self.register_file[instruction_to_execute.sr1
-                                + self.context_in_progress * REGS_PER_CONTEXT]
-                                as u32
-                                + instruction_to_execute.imm_0) as u16
+                            (self.reg(instruction_to_execute.sr1) as u32 + instruction_to_execute.imm_0) as u16
                         };
                         self.write_sram_half(half, &(address));
                         self.pc[self.context_in_progress] += 4;
-                        if debug_on()
-                            && (core_in_list || cores_to_monitor.len() == 0)
-                            && (*context_to_monitor == self.context_in_progress as i32
-                                || *context_to_monitor < 0)
-                        {
+                        if tracing {
                             println!("Local Write to {:0x} - Value: {}", address, half);
                         }
                     }
                     Operation::StoreWord => {
-                        let word = self.register_file[instruction_to_execute.dr
-                            + self.context_in_progress * REGS_PER_CONTEXT]
-                            as u32;
+                        let word = self.reg(instruction_to_execute.dr) as u32;
                         let address = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as u16
                         } else {
-                            (self.register_file[instruction_to_execute.sr1
-                                + self.context_in_progress * REGS_PER_CONTEXT]
-                                as u32
-                                + instruction_to_execute.imm_0) as u16
+                            (self.reg(instruction_to_execute.sr1) as u32 + instruction_to_execute.imm_0) as u16
                         };
                         self.write_sram_word(word, &address);
 
                         self.pc[self.context_in_progress] += 4;
-                        if debug_on()
-                            && (core_in_list || cores_to_monitor.len() == 0)
-                            && (*context_to_monitor == self.context_in_progress as i32
-                                || *context_to_monitor < 0)
-                        {
-                            if self.pc[self.context_in_progress] == 0x1728 {
-                                println!("End of dfs download");
-                            }
+                        if tracing {
                             println!("Local Write to {:0x} - Value: {}", address, word);
                         }
                     }
@@ -2744,26 +2548,10 @@ impl Core {
                         let address = if instruction_to_execute.imm_1 != 0 {
                             instruction_to_execute.imm_0 as u16
                         } else {
-                            self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as u16
+                            self.reg(instruction_to_execute.sr1) as u16
                                 + instruction_to_execute.imm_0 as u16
                         };
 
-                        // AI debug [41]: branch RESOLVE_START_NODE lookup (`lhu r1, r1, LEAF_CORE_LOOKUP_TABLE` at PC 0x0BF4 after [53]; update if branch code above it moves) with an index past entry 128
-                        if matches!(instruction_to_execute.operation, Operation::LoadHalfUnsigned)
-                            && self.pc[self.context_in_progress] == 0x0BFC
-                            && self.register_file[self.context_in_progress * REGS_PER_CONTEXT + instruction_to_execute.sr1] > 256
-                        {
-                            let base = self.context_in_progress * REGS_PER_CONTEXT;
-                            let ray = self.register_file[base] as u16;
-                            let words: Vec<String> = (0..16).map(|i| format!("{:08X}", self.read_sram_word(&(ray + 4 * i)))).collect();
-                            println!("BAD_START_INDEX core {} ctx {} cycle {} index*2 {} ray@{} [{}]", self.core_id, self.context_in_progress, self.cycle, self.register_file[base + instruction_to_execute.sr1], ray, words.join(" "));
-                            let c = self.context_in_progress; // AI debug [44]: local queue headers + this context's recent PC history
-                            let lq: Vec<u32> = [0x2AC4u16, 0x2AC8, 0x2ACC, 0x2AC4 + 1036, 0x2AC8 + 1036, 0x2ACC + 1036] /* LOCAL_RAY_QUEUE after [66]; update if branch data layout moves */.iter().map(|a| self.read_sram_word(a)).collect();
-                            let hist: Vec<String> = (0..256).map(|i| { let (p, cy) = self.pc_hist[c * 256 + ((self.pc_hist_idx[c] + i) & 255)]; format!("{:04X}@{}", p, cy) }).collect();
-                            println!("BAD_START_LQ core {} ctx {} even(h,t,c) {} {} {} odd(h,t,c) {} {} {}", self.core_id, c, lq[0], lq[1], lq[2] as i32, lq[3], lq[4], lq[5] as i32);
-                            println!("BAD_START_HIST core {} ctx {} {}", self.core_id, c, hist.join(" "));
-                        }
                         let value = match instruction_to_execute.operation {
                             Operation::LoadByteSigned => self.read_sram_byte_signed(&address),
 
@@ -2777,357 +2565,34 @@ impl Core {
 
                             _ => unreachable!(),
                         };
-                        self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr] = value;
+                        self.set_reg(instruction_to_execute.dr, value);
 
-                        if debug_on()
-                            && (core_in_list || cores_to_monitor.len() == 0)
-                            && (*context_to_monitor == self.context_in_progress as i32
-                                || *context_to_monitor < 0)
-                        {
+                        if tracing {
                             println!("Local Read from {:0x} - Value: {}", address, value);
-                            if self.pc[self.context_in_progress] == 0x1514 {
-                                println!("NODE_ID EXAMINED: {}", value);
-                            }
-                            if 0x1288 == self.pc[self.context_in_progress] {
-                                let base =  self.register_file
-                                        [self.context_in_progress * REGS_PER_CONTEXT + 1]
-                                        as u16;
-                                let read_word = |s: &mut Self, off: u16| {
-                                    s.read_sram_word(&base.wrapping_add(off))
-                                };
-                                let read_half = |s: &mut Self, off: u16| {
-                                    s.read_sram_half_unsigned(&base.wrapping_add(off))
-                                };
-                                let read_byte = |s: &mut Self, off: u16| {
-                                    s.read_sram_byte_unsigned(&base.wrapping_add(off))
-                                };
-
-                                let x_min = f32::from_bits(read_word(self, 0));
-                                let x_max = f32::from_bits(read_word(self, 4));
-                                let y_min = f32::from_bits(read_word(self, 8));
-                                let y_max = f32::from_bits(read_word(self, 12));
-                                let z_min = f32::from_bits(read_word(self, 16));
-                                let z_max = f32::from_bits(read_word(self, 20));
-
-                                let left_child = read_half(self, 24) as u16;
-                                let right_child = read_half(self, 26) as u16;
-                                let parent = read_half(self, 28) as u16;
-                                let core_owner = read_half(self, 30) as u16;
-
-                                let is_right = read_byte(self, 32) as u8;
-                                // pad bytes at 33, 34, 35 — skipped
-
-                                let queue_low_bit_addr = read_word(self, 36);
-                                let queue_high_bit_addr = read_half(self, 40) as u16;
-                                let prev_index = read_half(self, 42) as u16;
-                                let node_id = read_word(self, 44);
-
-                                let is_leaf = left_child == 0 && right_child == 0;
-
-                                println!(
-                                    "AABB Node @ 0x{:04X} (ctx {})",
-                                    base, self.context_in_progress
-                                );
-                                println!("  x range = [{:>12.6}, {:>12.6}]", x_min, x_max);
-                                println!("  y range = [{:>12.6}, {:>12.6}]", y_min, y_max);
-                                println!("  z range = [{:>12.6}, {:>12.6}]", z_min, z_max);
-                                println!(
-                                    "  left_child  = 0x{:04X}{}",
-                                    left_child,
-                                    if left_child == 0 { " (none)" } else { "" }
-                                );
-                                println!(
-                                    "  right_child = 0x{:04X}{}",
-                                    right_child,
-                                    if right_child == 0 { " (none)" } else { "" }
-                                );
-                                println!("  parent      = 0x{:04X}", parent);
-                                println!(
-                                    "  core_owner  = 0x{:04X}{}",
-                                    core_owner,
-                                    if core_owner == 0xFFFF { " (none)" } else { "" }
-                                );
-                                println!("  is_right    = {}", is_right);
-                                println!("  is_leaf     = {}", is_leaf);
-                                println!("  queue_low_bit_addr  = 0x{:08X}", queue_low_bit_addr);
-                                println!("  queue_high_bit_addr = 0x{:04X}", queue_high_bit_addr);
-                                println!("  prev_index  = {}", prev_index);
-                                println!("  node_id     = 0x{:08X} ({})", node_id, node_id);
-
-                            }
                         }
                         self.pc[self.context_in_progress] += 4;
                     }
 
                     Operation::AtomicAdd => {
-                        let address = self.register_file[instruction_to_execute.sr1
-                            + self.context_in_progress * REGS_PER_CONTEXT]
-                            as u32 as u16;
+                        let address = self.reg(instruction_to_execute.sr1) as u32 as u16;
                         let old_val = self.read_sram_word(&address);
                         let increment = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0
                         } else {
-                            self.register_file[instruction_to_execute.sr2
-                                + self.context_in_progress * REGS_PER_CONTEXT]
+                            self.reg(instruction_to_execute.sr2)
                         };
                         self.write_sram_word(old_val + increment, &address);
-                        self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr] = old_val;
-                        if debug_on()
-                            && (core_in_list || cores_to_monitor.is_empty())
-                            && (*context_to_monitor == self.context_in_progress as i32
-                                || *context_to_monitor < 0)
-                        {
+                        self.set_reg(instruction_to_execute.dr, old_val);
+                        if tracing {
                             println!("Local Atomadd from {:0x} - Old Value: {}", address, old_val);
-                            if self.pc[self.context_in_progress] == 0x1D90 {
-                                println!("DFS ALLOC HERE");
-                            }
                         }
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::BranchEq => {
-                        if debug_on()
-                            && (core_in_list || cores_to_monitor.len() == 0)
-                            && (*context_to_monitor == self.context_in_progress as i32
-                                || *context_to_monitor < 0)
-                        {
-                            if self.pc[self.context_in_progress] == 0x102C {
-                                let base = self.register_file
-                                    [self.context_in_progress * REGS_PER_CONTEXT]
-                                    as u16;
-
-                                let read_word = |s: &mut Self, off: u16| {
-                                    s.read_sram_word(&base.wrapping_add(off))
-                                };
-                                let read_half = |s: &mut Self, off: u16| {
-                                    s.read_sram_half_unsigned(&base.wrapping_add(off))
-                                };
-                                let read_byte = |s: &mut Self, off: u16| {
-                                    s.read_sram_byte_unsigned(&base.wrapping_add(off))
-                                };
-
-                                let ox = f32::from_bits(read_word(self, 0));
-                                let oy = f32::from_bits(read_word(self, 4));
-                                let oz = f32::from_bits(read_word(self, 8));
-                                let dx = f32::from_bits(read_word(self, 12));
-                                let dy = f32::from_bits(read_word(self, 16));
-                                let dz = f32::from_bits(read_word(self, 20));
-                                let inv_dx = f32::from_bits(read_word(self, 24));
-                                let inv_dy = f32::from_bits(read_word(self, 28));
-                                let inv_dz = f32::from_bits(read_word(self, 32));
-                                let t_max = f32::from_bits(read_word(self, 36));
-
-                                let leaf_node_starting_point = read_word(self, 40);
-                                let check_left = read_word(self, 44);
-                                let check_right = read_word(self, 48);
-
-                                let pix_x = read_half(self, 52) as u16;
-                                let pix_y = read_half(self, 54) as u16;
-
-                                let tri_index = read_word(self, 56);
-
-                                let bounce_count = read_byte(self, 60) as u8;
-                                let light_id = read_byte(self, 61) as u8;
-                                let ray_depth = read_byte(self, 62) as u8;
-                                let active_ray = read_byte(self, 63) as u8;
-
-                                println!("Ray @ 0x{:04X} (ctx {})", base, self.context_in_progress);
-                                println!(
-                                    "  origin    = ({:>12.6}, {:>12.6}, {:>12.6})",
-                                    ox, oy, oz
-                                );
-                                println!(
-                                    "  direction = ({:>12.6}, {:>12.6}, {:>12.6})",
-                                    dx, dy, dz
-                                );
-                                println!(
-                                    "  inv_dir   = ({:>12.6}, {:>12.6}, {:>12.6})",
-                                    inv_dx, inv_dy, inv_dz
-                                );
-                                println!("  t_max     = {}", t_max);
-                                println!(
-                                    "  leaf_node_starting_point = 0x{:08X}",
-                                    leaf_node_starting_point
-                                );
-                                println!("  check_left  = 0x{:08X}", check_left);
-                                println!("  check_right = 0x{:08X}", check_right);
-                                println!("  pixel       = ({}, {})", pix_x, pix_y);
-                                println!(
-                                    "  tri_index   = 0x{:08X}{}",
-                                    tri_index,
-                                    if tri_index == 0xFFFF_FFFF {
-                                        " (no hit)"
-                                    } else {
-                                        ""
-                                    }
-                                );
-                                println!("  bounce_count = {}", bounce_count);
-                                println!("  light_id     = {}", light_id);
-                                println!("  ray_depth    = {}", ray_depth);
-                                println!("  active_ray   = {}", active_ray);
-                            }
-                            if self.pc[self.context_in_progress] == 0x051C
-                                || self.pc[self.context_in_progress] == 0x1E34
-                            {
-                                let base = if self.pc[self.context_in_progress] != 0x1E34 {
-                                    self.register_file
-                                        [self.context_in_progress * REGS_PER_CONTEXT + 1]
-                                        as u16
-                                } else {
-                                    self.register_file
-                                        [self.context_in_progress * REGS_PER_CONTEXT + 13]
-                                        as u16
-                                };
-
-                                let read_word = |s: &mut Self, off: u16| {
-                                    s.read_sram_word(&base.wrapping_add(off))
-                                };
-                                let read_half = |s: &mut Self, off: u16| {
-                                    s.read_sram_half_unsigned(&base.wrapping_add(off))
-                                };
-                                let read_byte = |s: &mut Self, off: u16| {
-                                    s.read_sram_byte_unsigned(&base.wrapping_add(off))
-                                };
-
-                                let x_min = f32::from_bits(read_word(self, 0));
-                                let x_max = f32::from_bits(read_word(self, 4));
-                                let y_min = f32::from_bits(read_word(self, 8));
-                                let y_max = f32::from_bits(read_word(self, 12));
-                                let z_min = f32::from_bits(read_word(self, 16));
-                                let z_max = f32::from_bits(read_word(self, 20));
-
-                                let left_child = read_half(self, 24) as u16;
-                                let right_child = read_half(self, 26) as u16;
-                                let parent = read_half(self, 28) as u16;
-                                let core_owner = read_half(self, 30) as u16;
-
-                                let is_right = read_byte(self, 32) as u8;
-                                // pad bytes at 33, 34, 35 — skipped
-
-                                let queue_low_bit_addr = read_word(self, 36);
-                                let queue_high_bit_addr = read_half(self, 40) as u16;
-                                let prev_index = read_half(self, 42) as u16;
-                                let node_id = read_word(self, 44);
-
-                                let is_leaf = left_child == 0 && right_child == 0;
-
-                                println!(
-                                    "AABB Node @ 0x{:04X} (ctx {})",
-                                    base, self.context_in_progress
-                                );
-                                println!("  x range = [{:>12.6}, {:>12.6}]", x_min, x_max);
-                                println!("  y range = [{:>12.6}, {:>12.6}]", y_min, y_max);
-                                println!("  z range = [{:>12.6}, {:>12.6}]", z_min, z_max);
-                                println!(
-                                    "  left_child  = 0x{:04X}{}",
-                                    left_child,
-                                    if left_child == 0 { " (none)" } else { "" }
-                                );
-                                println!(
-                                    "  right_child = 0x{:04X}{}",
-                                    right_child,
-                                    if right_child == 0 { " (none)" } else { "" }
-                                );
-                                println!("  parent      = 0x{:04X}", parent);
-                                println!(
-                                    "  core_owner  = 0x{:04X}{}",
-                                    core_owner,
-                                    if core_owner == 0xFFFF { " (none)" } else { "" }
-                                );
-                                println!("  is_right    = {}", is_right);
-                                println!("  is_leaf     = {}", is_leaf);
-                                println!("  queue_low_bit_addr  = 0x{:08X}", queue_low_bit_addr);
-                                println!("  queue_high_bit_addr = 0x{:04X}", queue_high_bit_addr);
-                                println!("  prev_index  = {}", prev_index);
-                                println!("  node_id     = 0x{:08X} ({})", node_id, node_id);
-
-                                if self.pc[self.context_in_progress] == 0x051C {
-                                    let base = self.register_file
-                                        [self.context_in_progress * REGS_PER_CONTEXT]
-                                        as u16;
-
-                                    let read_word = |s: &mut Self, off: u16| {
-                                        s.read_sram_word(&base.wrapping_add(off))
-                                    };
-                                    let read_half = |s: &mut Self, off: u16| {
-                                        s.read_sram_half_unsigned(&base.wrapping_add(off))
-                                    };
-                                    let read_byte = |s: &mut Self, off: u16| {
-                                        s.read_sram_byte_unsigned(&base.wrapping_add(off))
-                                    };
-
-                                    let ox = f32::from_bits(read_word(self, 0));
-                                    let oy = f32::from_bits(read_word(self, 4));
-                                    let oz = f32::from_bits(read_word(self, 8));
-                                    let dx = f32::from_bits(read_word(self, 12));
-                                    let dy = f32::from_bits(read_word(self, 16));
-                                    let dz = f32::from_bits(read_word(self, 20));
-                                    let inv_dx = f32::from_bits(read_word(self, 24));
-                                    let inv_dy = f32::from_bits(read_word(self, 28));
-                                    let inv_dz = f32::from_bits(read_word(self, 32));
-                                    let t_max = f32::from_bits(read_word(self, 36));
-
-                                    let leaf_node_starting_point = read_word(self, 40);
-                                    let check_left = read_word(self, 44);
-                                    let check_right = read_word(self, 48);
-
-                                    let pix_x = read_half(self, 52) as u16;
-                                    let pix_y = read_half(self, 54) as u16;
-
-                                    let tri_index = read_word(self, 56);
-
-                                    let bounce_count = read_byte(self, 60) as u8;
-                                    let light_id = read_byte(self, 61) as u8;
-                                    let ray_depth = read_byte(self, 62) as u8;
-                                    let active_ray = read_byte(self, 63) as u8;
-
-                                    println!(
-                                        "Ray @ 0x{:04X} (ctx {})",
-                                        base, self.context_in_progress
-                                    );
-                                    println!(
-                                        "  origin    = ({:>12.6}, {:>12.6}, {:>12.6})",
-                                        ox, oy, oz
-                                    );
-                                    println!(
-                                        "  direction = ({:>12.6}, {:>12.6}, {:>12.6})",
-                                        dx, dy, dz
-                                    );
-                                    println!(
-                                        "  inv_dir   = ({:>12.6}, {:>12.6}, {:>12.6})",
-                                        inv_dx, inv_dy, inv_dz
-                                    );
-                                    println!("  t_max     = {}", t_max);
-                                    println!(
-                                        "  leaf_node_starting_point = 0x{:08X}",
-                                        leaf_node_starting_point
-                                    );
-                                    println!("  check_left  = 0x{:08X}", check_left);
-                                    println!("  check_right = 0x{:08X}", check_right);
-                                    println!("  pixel       = ({}, {})", pix_x, pix_y);
-                                    println!(
-                                        "  tri_index   = 0x{:08X}{}",
-                                        tri_index,
-                                        if tri_index == 0xFFFF_FFFF {
-                                            " (no hit)"
-                                        } else {
-                                            ""
-                                        }
-                                    );
-                                    println!("  bounce_count = {}", bounce_count);
-                                    println!("  light_id     = {}", light_id);
-                                    println!("  ray_depth    = {}", ray_depth);
-                                    println!("  active_ray   = {}", active_ray);
-                                }
-                            }
-                        }
-                        if self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr]
-                            == self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1]
+                        if self.reg(instruction_to_execute.dr) == self.reg(instruction_to_execute.sr1)
                         {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
+                            self.note_branch_taken(stats, instruction_to_execute.pc);
                             flush = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
@@ -3135,12 +2600,10 @@ impl Core {
                         }
                     }
                     Operation::BranchNe => {
-                        if self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr]
-                            != self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1]
+                        if self.reg(instruction_to_execute.dr) != self.reg(instruction_to_execute.sr1)
                         {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
+                            self.note_branch_taken(stats, instruction_to_execute.pc);
                             flush = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
@@ -3148,12 +2611,10 @@ impl Core {
                         }
                     }
                     Operation::BranchLTE => {
-                        let is_lt = self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr] as i32
-                            <= self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as i32;
+                        let is_lt = self.reg(instruction_to_execute.dr) as i32 <= self.reg(instruction_to_execute.sr1) as i32;
                         if is_lt {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
+                            self.note_branch_taken(stats, instruction_to_execute.pc);
                             flush = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
@@ -3161,12 +2622,10 @@ impl Core {
                         }
                     }
                     Operation::BranchGT => {
-                        let is_gt = self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr] as i32
-                            > self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as i32;
+                        let is_gt = self.reg(instruction_to_execute.dr) as i32 > self.reg(instruction_to_execute.sr1) as i32;
                         if is_gt {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
+                            self.note_branch_taken(stats, instruction_to_execute.pc);
                             flush = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
@@ -3174,12 +2633,10 @@ impl Core {
                         }
                     }
                     Operation::BranchGTU => {
-                        let is_gt = self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr]
-                            > self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1];
+                        let is_gt = self.reg(instruction_to_execute.dr) > self.reg(instruction_to_execute.sr1);
                         if is_gt {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
+                            self.note_branch_taken(stats, instruction_to_execute.pc);
                             flush = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
@@ -3187,12 +2644,10 @@ impl Core {
                         }
                     }
                     Operation::BranchLTEU => {
-                        let is_lt = self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr]
-                            <= self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1];
+                        let is_lt = self.reg(instruction_to_execute.dr) <= self.reg(instruction_to_execute.sr1);
                         if is_lt {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
+                            self.note_branch_taken(stats, instruction_to_execute.pc);
                             flush = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
@@ -3205,18 +2660,15 @@ impl Core {
                             instruction_to_execute.imm_0 as u16
                         } else {
                             flush = true;
-                            self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr2] as u16
+                            self.reg(instruction_to_execute.sr2) as u16
                         };
-                        self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr] = temp;
+                        self.set_reg(instruction_to_execute.dr, temp);
                     }
                     Operation::BlockVal => {
                         let fifo_idx = if instruction_to_execute.imm_1 != 0 {
                             instruction_to_execute.imm_0 as usize
                         } else {
-                            self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as usize
+                            self.reg(instruction_to_execute.sr1) as usize
                                 & 0x3F
                         };
                         if fifo_idx >= NUM_NOC_PIPES {
@@ -3224,10 +2676,9 @@ impl Core {
                             panic!("BAD PIPE INDEX");
                         }
                         if let Some(val) = self.noc_recv_fifo[fifo_idx].pop() {
-                            self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.dr] = val;
+                            self.set_reg(instruction_to_execute.dr, val);
                             self.pc[self.context_in_progress] += 4;
-                            println!("Core {} at context {} is clearing interrupt from mailbox pipe {}", self.core_id, self.context_in_progress ,fifo_idx);
+                            if !self.quiet_irq { println!("Core {} at context {} is clearing interrupt from mailbox pipe {}", self.core_id, self.context_in_progress ,fifo_idx); }
                         } else {
                             switch_ctx = true;
                         }
@@ -3236,24 +2687,18 @@ impl Core {
                         let fifo_idx = if instruction_to_execute.imm_1 != 0 {
                             instruction_to_execute.imm_0 as usize
                         } else {
-                            self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as usize
+                            self.reg(instruction_to_execute.sr1) as usize
                                 & 0x3F
                         };
 
                         let fill = self.noc_recv_fifo[fifo_idx].len();
 
-                        self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr] = fill as u32;
+                        self.set_reg(instruction_to_execute.dr, fill as u32);
 
                         self.pc[self.context_in_progress] += 4;
 
                         // Info about mailbox being checked
-                        if debug_on()
-                            && (core_in_list || cores_to_monitor.len() == 0)
-                            && (*context_to_monitor == self.context_in_progress as i32
-                                || *context_to_monitor < 0)
-                        {
+                        if tracing {
                             println!(
                                 "Core {} at context {} is checking mailbox pipe {} - fill level is {}",
                                 self.core_id, self.context_in_progress, fifo_idx, fill
@@ -3281,9 +2726,7 @@ impl Core {
                                 index += 1;
                             }
                             if interrupt_pending {
-                                self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                    + instruction_to_execute.dr] =
-                                    self.pc[self.context_in_progress] as u32;
+                                self.set_reg(instruction_to_execute.dr, self.pc[self.context_in_progress] as u32);
                                 self.pc[self.context_in_progress] =
                                     (SRAM_SIZE - NUM_NOC_PIPES * 4 + index * 4) as u16;
                             } else {
@@ -3315,17 +2758,17 @@ impl Core {
                     Operation::SetCtx => {
                         let mut cur_index = self.context_in_progress;
                         assert!(
-                            instruction_to_execute.imm_0 <= REGS_PER_CONTEXT as u32,
+                            instruction_to_execute.imm_0 <= CTX_CNT as u32,
                             "STUPID PROGRAMMER"
                         );
                         assert!(instruction_to_execute.imm_0 > 0, "STUPID PROGRAMMER");
                         for _ in 0..instruction_to_execute.imm_0 {
                             self.runnable[cur_index] = true;
-                            cur_index = (cur_index + 1) % REGS_PER_CONTEXT;
+                            cur_index = (cur_index + 1) % CTX_CNT;
                         }
                         while cur_index != self.context_in_progress {
                             self.runnable[cur_index] = false;
-                            cur_index = (cur_index + 1) % REGS_PER_CONTEXT;
+                            cur_index = (cur_index + 1) % CTX_CNT;
                         }
                         self.pc[self.context_in_progress] += 4;
                     }
@@ -3343,7 +2786,6 @@ impl Core {
                             "STUPID PROGRAMMER"
                         );
                         self.ctx_ownership = -1;
-                        // switch_ctx = true;
                         self.pc[self.context_in_progress] += 4;
                         if instruction_to_execute.imm_1 != 0 {
                             for context in 0..CTX_CNT {
@@ -3355,8 +2797,7 @@ impl Core {
                         let pipe = if instruction_to_execute.imm_1 != 0 {
                             instruction_to_execute.imm_0 as usize
                         } else {
-                            self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr2] as usize
+                            self.reg(instruction_to_execute.sr2) as usize
                         };
                         assert!(
                             pipe < NUM_NOC_PIPES,
@@ -3369,8 +2810,7 @@ impl Core {
                         let pipe = if instruction_to_execute.imm_1 != 0 {
                             instruction_to_execute.imm_0 as usize
                         } else {
-                            self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr2] as usize
+                            self.reg(instruction_to_execute.sr2) as usize
                         };
                         assert!(
                             pipe < NUM_NOC_PIPES,
@@ -3383,495 +2823,107 @@ impl Core {
                         let temp = self.memory_bits[self.context_in_progress];
 
                         self.memory_bits[self.context_in_progress] =
-                            self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1];
-                        self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr] = temp;
+                            self.reg(instruction_to_execute.sr1);
+                        self.set_reg(instruction_to_execute.dr, temp);
 
                         self.pc[self.context_in_progress] += 4;
                     }
-                    Operation::ReadSignedByteDram => {
+                    Operation::ReadSignedByteDram
+                    | Operation::ReadUnsignedByteDram
+                    | Operation::ReadSignedHalfDram
+                    | Operation::ReadUnsignedHalfDram
+                    | Operation::ReadWordDram => {
                         long_latency_op = true;
-                        let dram_address = (if instruction_to_execute.imm_1 != 0 {
-                            instruction_to_execute.imm_0 as u16 as usize
-                        } else {
-                            (self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as u32
-                                + instruction_to_execute.imm_0) as usize
-                        }) | (self.memory_bits[self.context_in_progress]
-                            as usize)
-                            << 32;
-                        self.note_dram_pc(dram_address); // AI [129] debug
-                        if self.top_bits_dram_stack != dram_address / DRAM_STACK_SIZE {
-                            self.dram_bytes_read_far += 1;
-                            let long_dram_request = LongDramRequest {
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                                address: dram_address,
-                                op: instruction_to_execute.operation,
-                                value_to_write: 0,
-                                core_id: self.core_id,
-                                origin_stack: self.top_bits_dram_stack,
-                                issue_cycle: mem.depart_far(self.cycle, crate::memory::MemKind::Read), // AI [128]/[131]: departure over this stack's outgoing link
-                            };
-                            if let Some(dram_request) = &self.dram_long_request {
-                                let could_send = dram_request[dram_address / DRAM_STACK_SIZE]
-                                    .send(long_dram_request);
-                                assert!(
-                                    could_send.is_ok(),
-                                    "Failed to send Request between OS Threads"
-                                );
-                            }
-                            let internal_long_dram_op = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_FAR,
-                                calculated_val: 0,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                            };
-                            let _ = internal_long_dram_op; // AI [128]: no fixed-latency placeholder; the reply is tagged
-                        } else {
-                            self.dram_bytes_read_close += 1;
-                            let value = dram[(dram_address % DRAM_STACK_SIZE) / 4];
-                            let byte_offset = dram_address % 4;
-                            let load_dispatch = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_CLOSE,
-                                calculated_val: ((value >> (byte_offset * 8)) & 0xFF) as i8 as i32
-                                    as u32,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                            };
-                            mem.submit_local(crate::memory::MemReq { arrival: self.cycle, addr: dram_address % DRAM_STACK_SIZE, kind: crate::memory::MemKind::Read, reply: Some(crate::memory::Reply { origin_stack: self.top_bits_dram_stack, core_id: self.core_id, register_index: load_dispatch.register_index, value: load_dispatch.calculated_val }) }, self.cycle); // AI [128]
-                        }
-
-                        self.pc[self.context_in_progress] += 4;
-                    }
-                    Operation::ReadUnsignedByteDram => {
-                        long_latency_op = true;
-                        let dram_address = (if instruction_to_execute.imm_1 != 0 {
-                            instruction_to_execute.imm_0 as u16 as usize
-                        } else {
-                            (self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as u32
-                                + instruction_to_execute.imm_0) as usize
-                        }) | (self.memory_bits[self.context_in_progress]
-                            as usize)
-                            << 32;
-                        self.note_dram_pc(dram_address); // AI [129] debug
-                        if self.top_bits_dram_stack != dram_address / DRAM_STACK_SIZE {
-                            self.dram_bytes_read_far += 1;
-                            let long_dram_request = LongDramRequest {
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                                address: dram_address,
-                                op: instruction_to_execute.operation,
-                                value_to_write: 0,
-                                core_id: self.core_id,
-                                origin_stack: self.top_bits_dram_stack,
-                                issue_cycle: mem.depart_far(self.cycle, crate::memory::MemKind::Read), // AI [128]/[131]: departure over this stack's outgoing link
-                            };
-                            if let Some(dram_request) = &self.dram_long_request {
-                                let could_send = dram_request[dram_address / DRAM_STACK_SIZE]
-                                    .send(long_dram_request);
-                                assert!(
-                                    could_send.is_ok(),
-                                    "Failed to send Request between OS Threads"
-                                );
-                            }
-                            let internal_long_dram_op = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_FAR,
-                                calculated_val: 0,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                            };
-                            let _ = internal_long_dram_op; // AI [128]: no fixed-latency placeholder; the reply is tagged
-                        } else {
-                            self.dram_bytes_read_close += 1;
-                            let value = dram[(dram_address % DRAM_STACK_SIZE) / 4];
-                            let byte_offset = dram_address % 4;
-                            let load_dispatch = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_CLOSE,
-                                calculated_val: ((value >> (byte_offset * 8)) & 0xFF) as u8 as u32,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                            };
-                            mem.submit_local(crate::memory::MemReq { arrival: self.cycle, addr: dram_address % DRAM_STACK_SIZE, kind: crate::memory::MemKind::Read, reply: Some(crate::memory::Reply { origin_stack: self.top_bits_dram_stack, core_id: self.core_id, register_index: load_dispatch.register_index, value: load_dispatch.calculated_val }) }, self.cycle); // AI [128]
-                        }
-                        self.pc[self.context_in_progress] += 4;
-                    }
-                    Operation::ReadSignedHalfDram => {
-                        long_latency_op = true;
-                        let dram_address = (if instruction_to_execute.imm_1 != 0 {
-                            instruction_to_execute.imm_0 as u16 as usize
-                        } else {
-                            (self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as u32
-                                + instruction_to_execute.imm_0) as usize
-                        }) | (self.memory_bits[self.context_in_progress]
-                            as usize)
-                            << 32;
+                        let op = instruction_to_execute.operation;
+                        let (bytes, name) = match op {
+                            Operation::ReadSignedByteDram | Operation::ReadUnsignedByteDram => (1usize, "Byte"),
+                            Operation::ReadSignedHalfDram | Operation::ReadUnsignedHalfDram => (2, "Half"),
+                            _ => (4, "Word"),
+                        };
+                        let dram_address = self.dram_address(&instruction_to_execute);
                         assert!(
-                            dram_address & 0x1 == 0,
-                            "DRAM Half LOADS CAN'T BE UNALIGNED; PC: {:08X}, DRAM ADDRESS: {:08X}",
+                            dram_address % bytes == 0,
+                            "DRAM {} LOADS CAN'T BE UNALIGNED; PC: {:08X}, DRAM ADDRESS: {:08X}",
+                            name,
                             self.pc[self.context_in_progress],
                             dram_address
                         );
-                        self.note_dram_pc(dram_address); // AI [129] debug
-                        if self.top_bits_dram_stack != dram_address / DRAM_STACK_SIZE {
-                            self.dram_bytes_read_far += 2;
-                            let long_dram_request = LongDramRequest {
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                                address: dram_address,
-                                op: instruction_to_execute.operation,
-                                value_to_write: 0,
-                                core_id: self.core_id,
-                                origin_stack: self.top_bits_dram_stack,
-                                issue_cycle: mem.depart_far(self.cycle, crate::memory::MemKind::Read), // AI [128]/[131]: departure over this stack's outgoing link
-                            };
-                            if let Some(dram_request) = &self.dram_long_request {
-                                let could_send = dram_request[dram_address / DRAM_STACK_SIZE]
-                                    .send(long_dram_request);
-                                assert!(
-                                    could_send.is_ok(),
-                                    "Failed to send Request between OS Threads"
-                                );
-                            }
-                            let internal_long_dram_op = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_FAR,
-                                calculated_val: 0,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                            };
-                            let _ = internal_long_dram_op; // AI [128]: no fixed-latency placeholder; the reply is tagged
-                        } else {
-                            self.dram_bytes_read_close += 2;
-                            let value = dram[(dram_address % DRAM_STACK_SIZE) / 4];
-                            let byte_offset = dram_address & 0x2; //will be either 0 or 2
-                            let load_dispatch = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_CLOSE,
-                                calculated_val: ((value >> (byte_offset * 8)) & 0xFFFF) as i16
-                                    as i32 as u32,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                            };
-                            mem.submit_local(crate::memory::MemReq { arrival: self.cycle, addr: dram_address % DRAM_STACK_SIZE, kind: crate::memory::MemKind::Read, reply: Some(crate::memory::Reply { origin_stack: self.top_bits_dram_stack, core_id: self.core_id, register_index: load_dispatch.register_index, value: load_dispatch.calculated_val }) }, self.cycle); // AI [128]
-                        }
-                        self.pc[self.context_in_progress] += 4;
-                    }
-                    Operation::ReadUnsignedHalfDram => {
-                        long_latency_op = true;
-                        let dram_address = (if instruction_to_execute.imm_1 != 0 {
-                            instruction_to_execute.imm_0 as u16 as usize
-                        } else {
-                            (self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as u32
-                                + instruction_to_execute.imm_0) as usize
-                        }) | (self.memory_bits[self.context_in_progress]
-                            as usize)
-                            << 32;
-                        assert!(
-                            dram_address & 0x1 == 0,
-                            "DRAM Half LOADS CAN'T BE UNALIGNED; PC: {:08X}, DRAM ADDRESS: {:08X}",
-                            self.pc[self.context_in_progress],
-                            dram_address
-                        );
-                        self.note_dram_pc(dram_address); // AI [129] debug
-                        if self.top_bits_dram_stack != dram_address / DRAM_STACK_SIZE {
-                            self.dram_bytes_read_far += 2;
-                            let long_dram_request = LongDramRequest {
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                                address: dram_address,
-                                op: instruction_to_execute.operation,
-                                value_to_write: 0,
-                                core_id: self.core_id,
-                                origin_stack: self.top_bits_dram_stack,
-                                issue_cycle: mem.depart_far(self.cycle, crate::memory::MemKind::Read), // AI [128]/[131]: departure over this stack's outgoing link
-                            };
-                            if let Some(dram_request) = &self.dram_long_request {
-                                let could_send = dram_request[dram_address / DRAM_STACK_SIZE]
-                                    .send(long_dram_request);
-                                assert!(
-                                    could_send.is_ok(),
-                                    "Failed to send Request between OS Threads"
-                                );
-                            }
-                            let internal_long_dram_op = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_FAR,
-                                calculated_val: 0,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                            };
-                            let _ = internal_long_dram_op; // AI [128]: no fixed-latency placeholder; the reply is tagged
-                        } else {
-                            self.dram_bytes_read_close += 2;
-                            let value = dram[(dram_address % DRAM_STACK_SIZE) / 4];
-
-                            let byte_offset = dram_address & 0x2; //will be either 0 or 2
-                            let load_dispatch = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_CLOSE,
-                                calculated_val: ((value >> (byte_offset * 8)) & 0xFFFF) as u16
-                                    as u32,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                            };
-                            mem.submit_local(crate::memory::MemReq { arrival: self.cycle, addr: dram_address % DRAM_STACK_SIZE, kind: crate::memory::MemKind::Read, reply: Some(crate::memory::Reply { origin_stack: self.top_bits_dram_stack, core_id: self.core_id, register_index: load_dispatch.register_index, value: load_dispatch.calculated_val }) }, self.cycle); // AI [128]
-                        }
-                        self.pc[self.context_in_progress] += 4;
-                    }
-                    Operation::ReadWordDram => {
-                        long_latency_op = true;
-                        let dram_address = (if instruction_to_execute.imm_1 != 0 {
-                            instruction_to_execute.imm_0 as u16 as usize
-                        } else {
-                            (self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as u32
-                                + instruction_to_execute.imm_0) as usize
-                        }) | (self.memory_bits[self.context_in_progress]
-                            as usize)
-                            << 32;
-                        assert!(
-                            dram_address & 0x3 == 0,
-                            "DRAM Word LOADS CAN'T BE UNALIGNED; PC: {:08X}, DRAM ADDRESS: {:08X}",
-                            self.pc[self.context_in_progress],
-                            dram_address
-                        );
-                        if debug_on()
-                            && (core_in_list || cores_to_monitor.len() == 0)
-                            && (*context_to_monitor == self.context_in_progress as i32
-                                || *context_to_monitor < 0)
-                        {
+                        if tracing && op == Operation::ReadWordDram {
                             println!("address: {}", dram_address);
                         }
-                        // println!("DRAM ADDRESS FOR CORE {}: {:08X}", self.core_id, dram_address);
-                        self.note_dram_pc(dram_address); // AI [129] debug
-                        if self.top_bits_dram_stack != dram_address / DRAM_STACK_SIZE {
-                            self.dram_bytes_read_far += 4;
-                            let long_dram_request = LongDramRequest {
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                                address: dram_address,
-                                op: instruction_to_execute.operation,
-                                value_to_write: 0,
-                                core_id: self.core_id,
-                                origin_stack: self.top_bits_dram_stack,
-                                issue_cycle: mem.depart_far(self.cycle, crate::memory::MemKind::Read), // AI [128]/[131]: departure over this stack's outgoing link
-                            };
-                            if let Some(dram_request) = &self.dram_long_request {
-                                let could_send = dram_request[dram_address / DRAM_STACK_SIZE]
-                                    .send(long_dram_request);
-                                assert!(
-                                    could_send.is_ok(),
-                                    "Failed to send Request between OS Threads"
-                                );
-                            }
-                            let internal_long_dram_op = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_FAR,
-                                calculated_val: 0,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                            };
-                            let _ = internal_long_dram_op; // AI [128]: no fixed-latency placeholder; the reply is tagged
+                        self.note_dram_pc(stats, dram_address);
+                        let register_index = self.reg_idx(instruction_to_execute.dr);
+                        if self.top_bits_dram_stack != phys_stack(dram_address) {
+                            self.dram_bytes_read_far += bytes;
+                            let req = self.far_request(&instruction_to_execute, dram_address, register_index, 0);
+                            mem.inject_far(self.cycle, req, phys_stack(dram_address)); // into this stack's request injection port
                         } else {
-                            self.dram_bytes_read_close += 4;
-                            let value = dram[(dram_address % DRAM_STACK_SIZE) / 4];
-                            let load_dispatch = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_CLOSE,
-                                calculated_val: value,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
+                            self.dram_bytes_read_close += bytes;
+                            let value = dram[phys_off(dram_address) / 4];
+                            let shifted = value >> ((dram_address & 0x3) * 8);
+                            let loaded_value = match op {
+                                Operation::ReadSignedByteDram => shifted as u8 as i8 as i32 as u32,
+                                Operation::ReadUnsignedByteDram => shifted as u8 as u32,
+                                Operation::ReadSignedHalfDram => shifted as u16 as i16 as i32 as u32,
+                                Operation::ReadUnsignedHalfDram => shifted as u16 as u32,
+                                _ => value,
                             };
-                            mem.submit_local(crate::memory::MemReq { arrival: self.cycle, addr: dram_address % DRAM_STACK_SIZE, kind: crate::memory::MemKind::Read, reply: Some(crate::memory::Reply { origin_stack: self.top_bits_dram_stack, core_id: self.core_id, register_index: load_dispatch.register_index, value: load_dispatch.calculated_val }) }, self.cycle); // AI [128]
-                            if debug_on()
-                                && (core_in_list || cores_to_monitor.len() == 0)
-                                && (*context_to_monitor == self.context_in_progress as i32
-                                    || *context_to_monitor < 0)
-                            {
+                            mem.submit_local(MemReq { arrival: self.cycle, addr: phys_off(dram_address), kind: MemKind::Read, reply: Some(Reply { origin_stack: self.top_bits_dram_stack, core_id: self.core_id, register_index, value: loaded_value }) });
+                            if tracing && op == Operation::ReadWordDram {
                                 println!("Read to {:0x} - Value: {}", dram_address, value);
                             }
                         }
                         self.pc[self.context_in_progress] += 4;
                     }
-                    Operation::StoreWordDram => {
-                        let dram_address = (if instruction_to_execute.imm_1 != 0 {
-                            instruction_to_execute.imm_0 as u16 as usize
-                        } else {
-                            (self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as u32
-                                + instruction_to_execute.imm_0) as usize
-                        }) | (self.memory_bits[self.context_in_progress]
-                            as usize)
-                            << 32;
+                    Operation::StoreWordDram | Operation::StoreHalfDram | Operation::StoreByteDram => {
+                        let (bytes, mask, name) = match instruction_to_execute.operation {
+                            Operation::StoreByteDram => (1usize, 0xFFu32, "Byte"),
+                            Operation::StoreHalfDram => (2, 0xFFFF, "Half"),
+                            _ => (4, 0xFFFF_FFFF, "Word"),
+                        };
+                        let dram_address = self.dram_address(&instruction_to_execute);
                         assert!(
-                            dram_address & 0x3 == 0,
-                            "DRAM Word STORES CAN'T BE UNALIGNED; PC: {:08X}, DRAM ADDRESS: {:08X}, CORE {}",
+                            dram_address % bytes == 0,
+                            "DRAM {} STORES CAN'T BE UNALIGNED; PC: {:08X}, DRAM ADDRESS: {:08X}, CORE {}",
+                            name,
                             self.pc[self.context_in_progress],
                             dram_address,
                             self.core_id
                         );
-
-                        let value_to_store = self.register_file[self.context_in_progress
-                            * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr];
-                        self.note_dram_pc(dram_address); // AI [129] debug
-                        if self.top_bits_dram_stack != dram_address / DRAM_STACK_SIZE {
-                            self.dram_bytes_wrote_far += 4;
-                            let long_dram_request = LongDramRequest {
-                                register_index: 0,
-                                address: dram_address,
-                                op: instruction_to_execute.operation,
-                                value_to_write: value_to_store,
-                                core_id: self.core_id,
-                                origin_stack: self.top_bits_dram_stack,
-                                issue_cycle: mem.depart_far(self.cycle, crate::memory::MemKind::Write), // AI [128]/[131]: departure over this stack's outgoing link
-                            };
-                            if let Some(dram_request) = &self.dram_long_request {
-                                let could_send = dram_request[dram_address / DRAM_STACK_SIZE]
-                                    .send(long_dram_request);
-                                assert!(
-                                    could_send.is_ok(),
-                                    "Failed to send Request between OS Threads"
-                                );
-                            }
+                        let value_to_store = self.reg(instruction_to_execute.dr) & mask;
+                        self.note_dram_pc(stats, dram_address);
+                        if self.top_bits_dram_stack != phys_stack(dram_address) {
+                            self.dram_bytes_wrote_far += bytes;
+                            let req = self.far_request(&instruction_to_execute, dram_address, 0, value_to_store);
+                            mem.inject_far(self.cycle, req, phys_stack(dram_address)); // into this stack's request injection port
                         } else {
-                            self.dram_bytes_wrote_close += 4;
-                            dram[(dram_address % DRAM_STACK_SIZE) / 4] = value_to_store;
-                            mem.submit_local(crate::memory::MemReq { arrival: self.cycle, addr: dram_address % DRAM_STACK_SIZE, kind: crate::memory::MemKind::Write, reply: None }, self.cycle); // AI [128]
-                        }
-                        self.pc[self.context_in_progress] += 4;
-
-
-
-                    }
-                    Operation::StoreHalfDram => {
-                        let dram_address = (if instruction_to_execute.imm_1 != 0 {
-                            instruction_to_execute.imm_0 as u16 as usize
-                        } else {
-                            (self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as u32
-                                + instruction_to_execute.imm_0) as usize
-                        }) | (self.memory_bits[self.context_in_progress]
-                            as usize)
-                            << 32;
-                        assert!(
-                            dram_address & 0x1 == 0,
-                            "DRAM Half STORES CAN'T BE UNALIGNED; PC: {:08X}, DRAM ADDRESS: {:08X}, CORE {}",
-                            self.pc[self.context_in_progress],
-                            dram_address,
-                            self.core_id
-                        );
-                        let value_to_store = self.register_file[self.context_in_progress
-                            * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr]
-                            & 0xFFFF;
-                        self.note_dram_pc(dram_address); // AI [129] debug
-                        if self.top_bits_dram_stack != dram_address / DRAM_STACK_SIZE {
-                            self.dram_bytes_wrote_far += 2;
-                            let long_dram_request = LongDramRequest {
-                                register_index: 0,
-                                address: dram_address,
-                                op: instruction_to_execute.operation,
-                                value_to_write: value_to_store,
-                                core_id: self.core_id,
-                                origin_stack: self.top_bits_dram_stack,
-                                issue_cycle: mem.depart_far(self.cycle, crate::memory::MemKind::Write), // AI [128]/[131]: departure over this stack's outgoing link
-                            };
-                            if let Some(dram_request) = &self.dram_long_request {
-                                let could_send = dram_request[dram_address / DRAM_STACK_SIZE]
-                                    .send(long_dram_request);
-                                assert!(
-                                    could_send.is_ok(),
-                                    "Failed to send Request between OS Threads"
-                                );
-                            }
-                        } else {
-                            self.dram_bytes_wrote_close += 2;
-                            let old_value = dram[(dram_address % DRAM_STACK_SIZE) / 4];
-                            let byte_offset = dram_address & 0x2;
-                            let mut value_to_store = (value_to_store as u32) << (byte_offset * 8);
-                            value_to_store =
-                                (old_value & !(0xFFFF << (byte_offset * 8))) | value_to_store;
-                            dram[(dram_address % DRAM_STACK_SIZE) / 4] = value_to_store;
-                            mem.submit_local(crate::memory::MemReq { arrival: self.cycle, addr: dram_address % DRAM_STACK_SIZE, kind: crate::memory::MemKind::Write, reply: None }, self.cycle); // AI [128]
-                        }
-                        self.pc[self.context_in_progress] += 4;
-                    }
-                    Operation::StoreByteDram => {
-                        let dram_address = (if instruction_to_execute.imm_1 != 0 {
-                            instruction_to_execute.imm_0 as u16 as usize
-                        } else {
-                            (self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as u32
-                                + instruction_to_execute.imm_0) as usize
-                        }) | (self.memory_bits[self.context_in_progress]
-                            as usize)
-                            << 32;
-                        let value_to_store = self.register_file[self.context_in_progress
-                            * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr]
-                            & 0xFF;
-                        self.note_dram_pc(dram_address); // AI [129] debug
-                        if self.top_bits_dram_stack != dram_address / DRAM_STACK_SIZE {
-                            self.dram_bytes_wrote_far += 1;
-                            let long_dram_request = LongDramRequest {
-                                register_index: 0,
-                                address: dram_address,
-                                op: instruction_to_execute.operation,
-                                value_to_write: value_to_store,
-                                core_id: self.core_id,
-                                origin_stack: self.top_bits_dram_stack,
-                                issue_cycle: mem.depart_far(self.cycle, crate::memory::MemKind::Write), // AI [128]/[131]: departure over this stack's outgoing link
-                            };
-                            if let Some(dram_request) = &self.dram_long_request {
-                                let could_send = dram_request[dram_address / DRAM_STACK_SIZE]
-                                    .send(long_dram_request);
-                                assert!(
-                                    could_send.is_ok(),
-                                    "Failed to send Request between OS Threads"
-                                );
-                            }
-                        } else {
-                            self.dram_bytes_wrote_close += 1;
-                            let old_value = dram[(dram_address % DRAM_STACK_SIZE) / 4];
-                            let byte_offset = dram_address & 0x3;
-                            let mut value_to_store = (value_to_store as u32) << (byte_offset * 8);
-                            value_to_store =
-                                (old_value & !(0xFF << (byte_offset * 8))) | value_to_store;
-                            dram[(dram_address % DRAM_STACK_SIZE) / 4] = value_to_store;
-                            mem.submit_local(crate::memory::MemReq { arrival: self.cycle, addr: dram_address % DRAM_STACK_SIZE, kind: crate::memory::MemKind::Write, reply: None }, self.cycle); // AI [128]
+                            self.dram_bytes_wrote_close += bytes;
+                            let w = phys_off(dram_address) / 4;
+                            let shift = (dram_address & 0x3) * 8;
+                            let old_w = dram[w];
+                            let new_w = (old_w & !(mask << shift)) | (value_to_store << shift); // merge a byte / half into its word
+                            dram[w] = new_w;
+                            if let Some(q) = mem.qdbg.as_mut() { q.note(&dram[..], phys_off(dram_address), self.cycle, self.core_id, self.context_in_progress as u8, self.pc[self.context_in_progress] as u16, new_w, old_w, true, false); } // DRAEM_QUEUE_CHECK
+                            mem.submit_local(MemReq { arrival: self.cycle, addr: phys_off(dram_address), kind: MemKind::Write, reply: None });
                         }
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::AtomicAddDram => {
                         long_latency_op = true;
                         let dram_address =
-                            self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr1] as usize
+                            self.reg(instruction_to_execute.sr1) as usize
                                 | (self.memory_bits[self.context_in_progress] as usize) << 32;
-                        if debug_on()
-                            && (core_in_list || cores_to_monitor.is_empty())
-                            && (*context_to_monitor == self.context_in_progress as i32
-                                || *context_to_monitor < 0)
-                        {
+                        if tracing {
                             println!("Global Atomadd from {:0x}", dram_address);
                         }
-                        if dram_address == 168_000_000 {
-                            /* This DRAM address should be RAYS-COMPLETED, need to know info about what core completes it */
-                            println!("CORE {} COMPLETED A RAY! Context: {}, Cycle: {}", self.core_id, self.context_in_progress, self.cycle);
+                        if dram_address == RAYS_COMPLETED_FULL_ADDR { // every finished ray adds to RAYS_COMPLETED once (StackStats::real_done)
+                            stats.real_done += 1;
                         }
                         let value_to_store = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0
                         } else {
-                            self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                                + instruction_to_execute.sr2]
+                            self.reg(instruction_to_execute.sr2)
                         };
-                        // AI debug [40]: tally every atomic add to the watched queue-count word, keyed by (core, pc)
-                        if dram_address == QCNT_WATCH_ADDR {
-                            let mut m = QCNT_LOG.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new())).lock().unwrap();
-                            let e = m.entry((self.core_id, self.pc[self.context_in_progress])).or_insert((0i64, 0u64));
-                            e.0 += value_to_store as i32 as i64;
-                            e.1 += 1;
-                        }
                         assert!(
                             dram_address & 0x3 == 0,
                             "DRAM Word LOADS CAN'T BE UNALIGNED; PC: {:08X}, DRAM ADDRESS: {:08X}, CORE {}",
@@ -3879,59 +2931,28 @@ impl Core {
                             dram_address,
                             self.core_id
                         );
-                        self.note_dram_pc(dram_address); // AI [129] debug
-                        if self.top_bits_dram_stack != dram_address / DRAM_STACK_SIZE {
+                        self.note_dram_pc(stats, dram_address);
+                        if self.top_bits_dram_stack != phys_stack(dram_address) {
                             self.dram_bytes_wrote_far += 4;
                             self.dram_bytes_read_far += 4;
-                            let long_dram_request = LongDramRequest {
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                                address: dram_address,
-                                op: instruction_to_execute.operation,
-                                value_to_write: value_to_store,
-                                core_id: self.core_id,
-                                origin_stack: self.top_bits_dram_stack,
-                                issue_cycle: mem.depart_far(self.cycle, crate::memory::MemKind::Atomic), // AI [128]/[131]: departure over this stack's outgoing link
-                            };
-                            if let Some(dram_request) = &self.dram_long_request {
-                                let could_send = dram_request[dram_address / DRAM_STACK_SIZE]
-                                    .send(long_dram_request);
-                                assert!(
-                                    could_send.is_ok(),
-                                    "Failed to send Request between OS Threads"
-                                );
-                            }
-                            let internal_long_dram_op = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_FAR,
-                                calculated_val: 0,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                            };
-                            let _ = internal_long_dram_op; // AI [128]: no fixed-latency placeholder; the reply is tagged
+                            let req = self.far_request(&instruction_to_execute, dram_address, self.reg_idx(instruction_to_execute.dr), value_to_store);
+                            mem.inject_far(self.cycle, req, phys_stack(dram_address)); // into this stack's request injection port
                         } else {
                             self.dram_bytes_wrote_close += 4;
                             self.dram_bytes_read_close += 4;
-                            let old_value = dram[(dram_address % DRAM_STACK_SIZE) / 4];
-                            dram[(dram_address % DRAM_STACK_SIZE) / 4] = old_value + value_to_store;
-                            let load_dispatch = PipelineStage {
-                                cycle_to_read: self.cycle + DRAM_LATENCY_CLOSE,
-                                calculated_val: old_value,
-                                register_index: instruction_to_execute.dr
-                                    + self.context_in_progress * REGS_PER_CONTEXT,
-                            };
-                            mem.submit_local(crate::memory::MemReq { arrival: self.cycle, addr: dram_address % DRAM_STACK_SIZE, kind: crate::memory::MemKind::Atomic, reply: Some(crate::memory::Reply { origin_stack: self.top_bits_dram_stack, core_id: self.core_id, register_index: load_dispatch.register_index, value: load_dispatch.calculated_val }) }, self.cycle); // AI [128]
+                            let old_value = dram[(phys_off(dram_address)) / 4];
+                            dram[(phys_off(dram_address)) / 4] = old_value + value_to_store;
+                            if let Some(q) = mem.qdbg.as_mut() { q.note(&dram[..], phys_off(dram_address), self.cycle, self.core_id, self.context_in_progress as u8, self.pc[self.context_in_progress] as u16, value_to_store, old_value, false, false); } // DRAEM_QUEUE_CHECK
+                            let register_index = self.reg_idx(instruction_to_execute.dr);
+                            let loaded_value = old_value;
+                            mem.submit_local(MemReq { arrival: self.cycle, addr: phys_off(dram_address), kind: MemKind::Atomic, reply: Some(Reply { origin_stack: self.top_bits_dram_stack, core_id: self.core_id, register_index, value: loaded_value }) });
                         }
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::SendFlit => {
-                        let full_address = self.register_file[self.context_in_progress
-                            * REGS_PER_CONTEXT
-                            + instruction_to_execute.sr1];
-                        let value_to_send = self.register_file[self.context_in_progress
-                            * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr];
+                        let full_address = self.reg(instruction_to_execute.sr1);
+                        let value_to_send = self.reg(instruction_to_execute.dr);
 
-                        // let mailbox_bits = (NUM_NOC_PIPES as u32).trailing_zeros();
                         let mailbox_mask = (NUM_NOC_PIPES as u32) - 1;
 
                         let (core_address, mailbox_index) = if instruction_to_execute.imm_1 != 0 {
@@ -3950,79 +2971,21 @@ impl Core {
                             cycle_to_read: self.cycle + 1,
                             origin_x: self.x_dim,
                             origin_y: self.y_dim,
-                            src_ctx: self.context_in_progress as u8, // AI debug [153]
-                            src_isb: (self.read_sram_word(&0x38u16) != 0) as u8,
-                            src_pc: self.pc[self.context_in_progress] as u16,
-                            sent_cycle: self.cycle,
                         };
-                        /* Rejection Flits -> top 8 its of the 32 bit value isn't 5*/
-                        // if (mailbox_index as u16 == 33 || mailbox_index as u16 == 13 || mailbox_index as u16 == 29) {
-                        // if (value_to_send >> 24) & 7 != 5 {
-                        //     println!("Core {} at context {} is sending a flit with value {:08X} that will reject the incoming value from the receiver. Flit destination: ({}, {}), Mailbox: {}, Cycle: {}", self.core_id, self.context_in_progress, value_to_send, outgoing_flit.destination_x, outgoing_flit.destination_y, outgoing_flit.mailbox_id, self.cycle);
-                        // }
-                        // }
 
-                        self.flits_sent += 1;
-                        self.flit_sent_manhattan_distance_traversed +=
-                            (outgoing_flit.origin_x as i64 - outgoing_flit.destination_x as i64)
-                                .abs() as usize
-                                + (outgoing_flit.origin_y as i64
-                                    - outgoing_flit.destination_y as i64)
-                                    .abs() as usize;
                         if self.output_noc_send.is_full_for(outgoing_flit.mailbox_id) {
                             switch_ctx = true;
-                            // println!("Core {} at context {} is trying to send a flit but the output buffer is full. Flit destination: ({}, {}), Mailbox: {}, Value: {}, Cycle: {}", self.core_id, self.context_in_progress, outgoing_flit.destination_x, outgoing_flit.destination_y, outgoing_flit.mailbox_id, outgoing_flit.value_to_send, self.cycle);
                         } else {
-                            let _ = self.output_noc_send.push(outgoing_flit.clone());
+                            self.flits_sent += 1;
+                            self.flit_sent_manhattan_distance_traversed +=
+                                (outgoing_flit.origin_x as i64 - outgoing_flit.destination_x as i64).unsigned_abs() as usize
+                                + (outgoing_flit.origin_y as i64 - outgoing_flit.destination_y as i64).unsigned_abs() as usize;
+                            let _ = self.output_noc_send.push(outgoing_flit);
                             self.pc[self.context_in_progress] += 4;
-                            // AI debug [153]: a ray ACK (5 << 24 | my core * 16 + ctx, to a response mailbox 16-31) promises 16 words on my
-                            //   data mailbox ctx; a NoC-clone GO (0xC0000000 | id) means a geometry stream on my pipe 0.
-                            if (16..32).contains(&mailbox_index) {
-                                if value_to_send >> 24 == 5 { self.data_expect[(value_to_send & 0xF) as usize] += 16; self.ack_to[(value_to_send & 0xF) as usize] = (core_address as u16, self.cycle); }
-                                if value_to_send >> 30 == 3 { self.clone_go_cycle = self.cycle; }
-                            }
-                            // AI debug [156]: sender side of the ray handshake. A context sends one request on 32/33 and must get exactly one
-                            //   reply (ACK 5 / reject 7 / wrong core 8 / router auto-reject) on 16 + ctx from that same core.
-                            if mailbox_index == 32 || mailbox_index == 33 {
-                                let c = self.context_in_progress;
-                                if self.req_pending[c].0 != 0xFFFF && HS_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 {
-                                    println!("HS REQ_OVERWRITE core {} ctx {} pc 0x{:04X} new dest {} cycle {} | old dest {} cycle {} word 0x{:08X}", self.core_id, c, self.pc[c].wrapping_sub(4), core_address, self.cycle, self.req_pending[c].0, self.req_pending[c].1, self.req_pending[c].2);
-                                }
-                                self.req_pending[c] = (core_address as u16, self.cycle, value_to_send);
-                                if self.ack_recv[c].1 != 0 && HS_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 { // AI debug [157]
-                                    println!("HS STREAM_ABANDONED core {} ctx {} pc 0x{:04X} cycle {} new request to core {} | ack 0x{:08X} at {} words left {}", self.core_id, self.context_in_progress, self.pc[self.context_in_progress].wrapping_sub(4), self.cycle, core_address, self.ack_recv[c].0, self.ack_recv[c].2, self.ack_recv[c].1);
-                                    self.hs_dump(c, "STREAM_ABANDONED"); // AI debug [158]
-                                }
-                            }
-                            if mailbox_index < 16 { // AI debug [157]: sender side of a ray stream: every data word must follow an ACK from that core / pipe
-                                let c = self.context_in_progress;
-                                let a = self.ack_recv[c];
-                                let (ack_core, ack_pipe) = ((a.0 >> 4) & 0x1FFF, a.0 & 0xF);
-                                if a.1 > 0 && ack_core == core_address && ack_pipe == mailbox_index {
-                                    self.ack_recv[c].1 -= 1;
-                                } else if mailbox_index != 0 && HS_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 {
-                                    println!("HS SEND_NO_ACK core {} ctx {} pc 0x{:04X} cycle {} to core {} pipe {} value 0x{:08X} | last ack 0x{:08X} (core {} pipe {}) at {} words left {}",
-                                        self.core_id, c, self.pc[c].wrapping_sub(4), self.cycle, core_address, mailbox_index, value_to_send, a.0, ack_core, ack_pipe, a.2, a.1);
-                                    self.hs_dump(c, "SEND_NO_ACK"); // AI debug [158]
-                                }
-                            }
                         }
-                        // if debug_on()
-                        //     && (core_in_list || cores_to_monitor.len() == 0)
-                        //     && (*context_to_monitor == self.context_in_progress as i32
-                        //         || *context_to_monitor < 0)
-                        // {
-                            // println!("SENT FLIT: CORE: {}, VALUE: {}, MAILBOX: {}", 
-                            //     outgoing_flit.destination_x + outgoing_flit.destination_y * (CORES_IN_X * CORES_IN_X_STACK), 
-                            //     outgoing_flit.value_to_send, outgoing_flit.mailbox_id
-                            // );
-                        // }
-
-
                     }
                     Operation::GetLowClock => {
-                        self.register_file[self.context_in_progress * REGS_PER_CONTEXT
-                            + instruction_to_execute.dr] = self.cycle as u32;
+                        self.set_reg(instruction_to_execute.dr, self.cycle as u32);
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::SwitchCtx => {
@@ -4030,19 +2993,16 @@ impl Core {
                         self.pc[self.context_in_progress] += 4;
                     }
                 }
-            } else {
+            } else if self.monitor {
                 while self.core_busy.len() <= self.cycle as usize / NOC_UTIL_EPOCH_LEN {
                     self.core_busy.push(0);
                 }
                 self.core_busy[self.cycle as usize / NOC_UTIL_EPOCH_LEN] += 1
             }
-            self.register_file
-                [REGS_PER_CONTEXT * self.context_in_progress + REGS_PER_CONTEXT - 1] =
-                (CTX_CNT * self.core_id as usize + self.context_in_progress) as u32;
+            self.set_reg(REGS_PER_CONTEXT - 1, (CTX_CNT * self.core_id as usize + self.context_in_progress) as u32);
             if long_latency_op && instruction_to_execute.dr != REGS_PER_CONTEXT - 1 {
-                self.register_ready
-                    [REGS_PER_CONTEXT * self.context_in_progress + instruction_to_execute.dr] =
-                    false;
+                let i = self.reg_idx(instruction_to_execute.dr);
+                self.register_ready[i] = false;
             }
             if switch_ctx {
                 let mut next_ctx = None;
@@ -4121,13 +3081,6 @@ impl Core {
 
         self.decoded_instruction = next_decoded;
 
-        if !self.cyc_ring.is_empty() { // AI debug [159]: no instruction issued this cycle -> record the context in progress and its pc, issued = 0
-            let c = self.context_in_progress;
-            let e = if self.cyc_rec != 0 { self.cyc_rec } else { (self.pc[c] as u32) | ((c as u32) << 16) | (1 << 21) };
-            let m = self.cyc_ring.len() - 1;
-            self.cyc_ring[(self.cycle as usize) & m] = e;
-            self.cyc_rec = 0;
-        }
         self.cycle += 1;
     }
 }

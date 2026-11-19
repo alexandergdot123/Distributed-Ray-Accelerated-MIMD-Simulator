@@ -38,7 +38,7 @@ INITIALIZE_CORE:
     sw r4, NODE_INDEX_OF_ROOT
     srl r5, r3, 30                       # AI [61]: boot-table bit 30 = this is a clone reboot (set by the donor)
     and r5, r5, 1
-    sw r5, 65520                         # AI [61]: flag for the firmware (unused interrupt-vector slot of pipe 60)
+    sw r5, 57328                         # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65520)
     lw r0, dram_queue_addresses_high    
 
     setmembits r0   
@@ -54,7 +54,7 @@ INITIALIZE_CORE:
     sw r2, RAY_QUEUE_HIGH
     sw r3, RAY_QUEUE_LOW
     setmembits r2
-    bne r5, r0, INIT_SKIP_REGISTER, false  # AI [61]: a clone registers as an owner only after its firmware has booted (r0 = 0 here)
+    beq r15, r15, INIT_SKIP_REGISTER, true # AI [267] (Alex): never register here: main.rs writes the startup owner lists and SLOT_IDX; clones register in CLONE_REG (same size, so the init image layout is unchanged)
     add r3, r3, 12
     atomadd_d r4, r3, 1
 MY_TICKET_HAS_NOT_ARRIVED:
@@ -86,31 +86,31 @@ INIT_SKIP_REGISTER:
     # uint32_t r1 = self.num_instructions_branch;
     lw r1, num_instructions_branch
 
-    # uint32_t r2 = self.branch_addr_high;
-    lw r2, branch_addr_high      # r2 = branch_addr_high
-
-    # set_address_bits(r2);
-    setmembits r2
-
     # uint32_t r2 = self.branch_addr_low;
     lw r2, branch_addr_low
 
-    # goto bootloader_reuse;
-    beq r15, r15, bootloader_reuse, true
+    # goto OWN_STACK_IMAGE;
+    beq r15, r15, OWN_STACK_IMAGE, true   # AI [290]
 
     # uint32_t r1 = self.num_instructions_leaf;
 download_leaf_core_code:
     lw r1, num_instructions_leaf     # r1 = num_instructions_leaf
 
-    # uint32_t r2 = self.leaf_addr_high;
-    lw r2, leaf_addr_high
-
-    # set_address_bits(r2);
-    setmembits r2
-
     # uint32_t r2 = self.leaf_addr_low;
     lw r2, leaf_addr_low             # r2 = leaf_addr_low
 
+OWN_STACK_IMAGE:                         # AI [290] (Alex): download the image from my own stack's copy (main.rs writes one into every stack
+    srl r5, r15, 4                       #   at 2_001_000_000 / 2_001_100_000). Every reboot read it from stack 0, one word per load; at the
+    srl r6, r5, 12                       #   end of Y38 stack 0's incoming link had ~29.5K far requests queued, ~740 cycles per word, ~1.8M
+    sll r6, r6, 2                        #   cycles per boot. Stack = (core_id >> 12) * 4 + ((core_id >> 5) & 3), as [152].
+    srl r5, r5, 5
+    and r5, r5, 3
+    or r5, r5, r6                        # my stack 0..7
+    srl r6, r5, 1
+    setmembits r6                        # membits = stack >> 1
+    and r5, r5, 1
+    sll r5, r5, 31
+    or r2, r2, r5                        # address bit 31 = stack & 1
     # uint32_t r3 = self.start_of_code_in_sram;
 bootloader_reuse:
     lw r3, START_OF_DOWNLOADING_MORE_CODE
@@ -126,17 +126,24 @@ dram_queue_addresses_high:
 dram_queue_addresses_low:
     .data 63070000  
 num_instructions_branch:
-    .data 3039   # AI [154]: image ends at RAY_ARRAY = 0x2FC0: (0x2FC0 - 0x44) / 4 = 3039 words ([152]: 3037; [B4]: 3016; [B1]: 2982; originally 2900)
+#AI[337]    .data 3360   # AI [325] (Claude): RAY_ARRAY 0x34C4: (0x34C4 - 0x44) / 4 = 3360 (unused and commented-out variables removed; image ends 0x4E0C, node base 0x5000)
+#AI[338]    .data 3367   # AI [337] (Claude): RAY_ARRAY 0x34E0: (0x34E0 - 0x44) / 4 = 3367 (final pass on stack 0 cores only, +7; image ends 0x4E28, node base 0x5000)
+#AI[339]    .data 3371   # AI [338] (Claude): RAY_ARRAY 0x34F0: (0x34F0 - 0x44) / 4 = 3371 (tile struct words restored, +4; image ends 0x4E38, node base 0x5000)
+#AI[350]    .data 3372   # AI [339] (Claude): RAY_ARRAY 0x34F4: (0x34F4 - 0x44) / 4 = 3372 (4th cur_ray_spawned word back, +1; image ends 0x4E3C, node base 0x5000)
+    .data 3375   # AI [350] (Claude): RAY_ARRAY 0x3500: (0x3500 - 0x44) / 4 = 3375 (spawner growth p = (100K - in flight) / 400K, +3; image ends 0x4E48, node base 0x5000)
 branch_addr_high:
     .data 0   
 branch_addr_low:
-    .data 424 
+    .data 2001000024                     # AI [290]: + bit 31 / membits of my stack (OWN_STACK_IMAGE); was stack 0, 424
 num_instructions_leaf:
-    .data 2500  
+#AI[333]    .data 2579   # AI [292] (Claude): leaf RAY_ARRAY 0x26E8: (0x26E8 - 0x44) / 4 + 106 = 2579 ([293] end-of-frame reboot, home record)
+#AI[335]    .data 2567   # AI [333] (Claude): leaf RAY_ARRAY 0x26B8: (0x26B8 - 0x44) / 4 + 106 = 2567 (switchctx runs -> RELAX / RELAX_12 / RELAX_R8; image ends 0x3C74, NODE_ARRAY_TOP 0x4300)
+#AI[337]    .data 2544   # AI [335] (Claude): leaf RAY_ARRAY 0x265C: (0x265C - 0x44) / 4 + 106 = 2544 (unused variables and their stores removed; image ends 0x3ADC, NODE_ARRAY_TOP 0x4300)
+    .data 2551   # AI [337] (Claude): leaf RAY_ARRAY 0x2678: (0x2678 - 0x44) / 4 + 106 = 2551 (final pass on stack 0 cores only, +7; image ends 0x3AF8, NODE_ARRAY_TOP 0x4300)
 leaf_addr_high:
     .data 0   
 leaf_addr_low:
-    .data 61010024   
+    .data 2001100024                     # AI [290]: + bit 31 / membits of my stack (OWN_STACK_IMAGE); was stack 0, 61010024
 AND_MASK:
     .data 0x3FFFFFFF                    # AI [61]: was 0x7FFFFFFF; bit 30 is now the clone-boot flag
 START_OF_DOWNLOADING_MORE_CODE:

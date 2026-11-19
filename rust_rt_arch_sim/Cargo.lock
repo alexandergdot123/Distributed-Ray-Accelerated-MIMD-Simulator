@@ -555,6 +555,7 @@ dependencies = [
  "ndarray",
  "ndarray-npy",
  "rand",
+ "zip",
 ]
 
 [[package]]

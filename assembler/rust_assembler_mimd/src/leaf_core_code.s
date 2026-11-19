@@ -1,7 +1,5 @@
 .org 0x2C //TODO
 
-
-
     beq r15, r15, download_bvh_tree, true
 
     RAY_QUEUE_HIGH: 
@@ -14,446 +12,12 @@
     .data -1
     NODE_INDEX_OF_ROOT:
     .data -1
-    beq r15, r15, download_bvh_tree, true
-SWITCH_DRAM_QUEUE:
-    lw r12, NODE_ID_TABLE_HIGH
-    setmembits r12
-    lw r12, NODE_ID_TABLE_LOW
-    sll r11, r11, 2
-    add r12, r12, r11
-    lw_d r9, r12, 0
-    lw_d r10, r12, 4
-    lw r2, RAY_QUEUE_HIGH   # r2 = q_high #assume high in r2, low in
-    lw r3, RAY_QUEUE_LOW    # r3 = q_low
-    sw r9, RAY_QUEUE_HIGH
-    sw r10, RAY_QUEUE_LOW
-    and r14, r14, 0
-    add r9, r14, LOCAL_QUEUE_FLUSHING
-    atomadd r15, r9, 1
-    add r10, r14, 16 
-WAIT_FOR_FLUSH_READY_SWITCH_DRAM_QUEUE:
-    lw r9, LOCAL_QUEUE_FLUSHING
-    switchctx
-    bne r10, r9, WAIT_FOR_FLUSH_READY_SWITCH_DRAM_QUEUE, true #beq to bne (VALIDATED)
-    # ;     set_address_bits(q_high);
-
-    setmembits r2
-# ;     uint32_t my_ticket = atomic_add_dram(q_low + 12, 1);
-    add r4, r3, 12
-    atomadd_d r5, r4, 1
-REMOVE_TICKET_WAIT_EMERGENCY:
-    lw_d r4, r3, 16
-    bne r4, r5, REMOVE_TICKET_WAIT_EMERGENCY, true
-    add r4, r3, 20
-    and r5, r5, 0
-    add r5, r5, -8192
-    atomadd_d r15, r4, r5
-LOCKING_BULLSHIT_EMERGENCY:
-    lw_d r9, r4, 0
-    bne r5, r9, LOCKING_BULLSHIT_EMERGENCY, true
-    add r6, r3, 28 
-    and r8, r8, 0
-    srl r9, r15, 4
-    lw_d r4, r4, 4
-find_our_slot_remove_emergency:
-    add r10, r14, 256
-    beq r4, r10, RELEASE_INSERT_LOCK, false
-    sll r10, r8, 1              # r10 = i * 2
-    add r10, r10, r6            # r10 = slots_base + i * 2
-    lhu_d r11, r10, 0           # r11 = slot_val
-    beq r11, r9, found_our_slot_remove_emergency, true
-    add r8, r8, 1
-    beq r15, r15, find_our_slot_remove_emergency, true
-
-found_our_slot_remove_emergency:
-    # last_slot_addr = slots_base + (owner_count - 1) * 2
-    add r11, r4, -1             # r11 = owner_count - 1
-    sll r11, r11, 1             # r11 = (owner_count - 1) * 2
-    add r11, r11, r6            # r11 = last_slot_addr
-    # last_val = load_dram_half(last_slot_addr)
-    lhu_d r12, r11, 0           # r12 = last_val
-    # store_dram_half(slots_base + i * 2, last_val)
-    # r10 still = slots_base + i * 2
-    sh_d r12, r10, 0            # slots[i] = last_val
-    # store_dram_half(last_slot_addr, 0)
-    and r12, r12, 0
-    sh_d r12, r11, 0            # last slot = 0
-    # atomic_add_dram(q_low + 24, -1)
-    add r10, r3, 24             # r10 = &core_owner_count
-    atomadd_d r12, r10, -1     # core_owner_count--
-release_remove_emergency:
-    # atomic_add_dram(q_low + 20, LOCK_DECREMENT)
-    # rebuild LOCK_DECREMENT = 0x7FFFFFFF
-    add r10, r3, 20             # r10 = &lock
-    atomadd_d r12, r10, 8192     # release lock
-    # atomic_add_dram(q_low + 16, 1)
-    add r10, r3, 16             # r10 = &now_serving
-    and r5, r5, 0
-    add r5, r5, 1
-    atomadd_d r12, r10, r5     # advance now_serving
-# ;     set_address_bits(q_high);
-    lw r2, RAY_QUEUE_HIGH   # ASSUME: r2 = q_high
-    lw r3, RAY_QUEUE_LOW    # r3 = q_low
-    setmembits r2
-# ;     uint32_t my_ticket = atomic_add_dram(q_low + 12, 1);
-    add r4, r3, 12
-    atomadd_d r5, r4, 1
-ADD_TICKET_WAIT_EMERGENCY:
-# ;     uint32_t now_serving = load_dram_word(q_low + 16)
-# ;     if (now_serving != my_ticket) <- should be while
-# ;     {
-# ;         now_serving = load_dram_word(q_low + 16)
-# ;     }
-    lw_d r4, r3, 16
-    bne r4, r5, ADD_TICKET_WAIT_EMERGENCY, true
-
-# ;     int32_t lock_val = atomic_add_dram(q_low + 20, -LOCK_DECREMENT);
-# ;     while (lock_val != -LOCK_DECREMENT)
-# ;     {
-# ;         lock_val = load_dram_word(q_low + 20);
-# ;     }
-    add r4, r3, 20
-    and r5, r5, 0
-    add r5, r5, -8192
-    atomadd_d r15, r4, r5
-LOCKING_BULLSHIT_INSERT_EMERGENCY:
-    lw_d r9, r4, 0
-    bne r5, r9, LOCKING_BULLSHIT_INSERT_EMERGENCY, true
-    # uint32_t slots_base = q_low + 28
-    add r6, r3, 28              # r6 = slots_base
-
-    # uint32_t i = 0
-    and r8, r8, 0               # r8 = i = 0
-
-    # core_id = r15 >> 4
-    srl r9, r15, 4              # r9 = core_id
-    lw_d r4, r4, 4    # r4 = owner_count
-
-    sll r4, r4, 1
-    add r6, r6, r4
-    srl r12, r15, 4
-    # last_val = load_dram_half(last_slot_addr)
-    sh_d r12, r6, 0           # r12 = last_val
-
-    # atomic_add_dram(q_low + 24, -1)
-    add r10, r3, 24             # r10 = &core_owner_count
-    atomadd_d r12, r10, 1     # core_owner_count--
-    # atomic_add_dram(q_low + 20, LOCK_DECREMENT)
-    # rebuild LOCK_DECREMENT = 0x7FFFFFFF
-    add r10, r3, 20             # r10 = &lock
-    atomadd_d r12, r10, 8192     # release lock
-
-    # atomic_add_dram(q_low + 16, 1)
-    add r10, r3, 16             # r10 = &now_serving
-    and r5, r5, 0
-    add r5, r5, 1
-    atomadd_d r12, r10, r5     # advance now_serving
-
-    beq r15, r15, download_bvh_tree, true
-
-
-
-
-REMOVE_FROM_RAY_QUEUE_DRAM:
-# ;     set_address_bits(q_high);
-    lw r2, RAY_QUEUE_HIGH   # r2 = q_high #assume high in r2, low in
-    lw r3, RAY_QUEUE_LOW    # r3 = q_low
-    setmembits r2
-# ;     uint32_t my_ticket = atomic_add_dram(q_low + 12, 1);
-    add r4, r3, 12
-    atomadd_d r5, r4, 1
-REMOVE_TICKET_WAIT:
-# ;     uint32_t now_serving = load_dram_word(q_low + 16)
-# ;     if (now_serving != my_ticket) <- should be while
-# ;     {
-# ;         now_serving = load_dram_word(q_low + 16)
-# ;     }
-    lw_d r4, r3, 16
-    bne r4, r5, REMOVE_TICKET_WAIT, true
-
-# ;     int32_t lock_val = atomic_add_dram(q_low + 20, -LOCK_DECREMENT);
-# ;     while (lock_val != -LOCK_DECREMENT)
-# ;     {
-# ;         lock_val = load_dram_word(q_low + 20);
-# ;     }
-    add r4, r3, 20
-    and r5, r5, 0
-    add r5, r5, -8192
-    atomadd_d r15, r4, r5
-LOCKING_BULLSHIT:
-    lw_d r9, r4, 0
-    bne r5, r9, LOCKING_BULLSHIT, true
-    # r4 = owner_count
-    # uint32_t slots_base = q_low + 28
-    add r6, r3, 28              # r6 = slots_base
-
-    # uint32_t i = 0
-    and r8, r8, 0               # r8 = i = 0
-
-    # core_id = r15 >> 4
-    srl r9, r15, 4              # r9 = core_id
-    lw_d r4, r4, 4
-find_our_slot_remove:
-    add r10, r14, 256
-    beq r4, r10, RELEASE_INSERT_LOCK, false
-    # slot_val = load_dram_half(slots_base + i * 2)
-    sll r10, r8, 1              # r10 = i * 2
-    add r10, r10, r6            # r10 = slots_base + i * 2
-    lhu_d r11, r10, 0           # r11 = slot_val
-
-    # if (slot_val == core_id) goto found_our_slot_remove
-    beq r11, r9, found_our_slot_remove, true
-
-    # i++
-    add r8, r8, 1
-    beq r15, r15, find_our_slot_remove, true
-
-found_our_slot_remove:
-    # last_slot_addr = slots_base + (owner_count - 1) * 2
-    add r11, r4, -1             # r11 = owner_count - 1
-    sll r11, r11, 1             # r11 = (owner_count - 1) * 2
-    add r11, r11, r6            # r11 = last_slot_addr
-
-    # last_val = load_dram_half(last_slot_addr)
-    lhu_d r12, r11, 0           # r12 = last_val
-
-    # store_dram_half(slots_base + i * 2, last_val)
-    # r10 still = slots_base + i * 2
-    sh_d r12, r10, 0            # slots[i] = last_val
-
-    # store_dram_half(last_slot_addr, 0)
-    and r12, r12, 0
-    sh_d r12, r11, 0            # last slot = 0
-
-    # atomic_add_dram(q_low + 24, -1)
-    add r10, r3, 24             # r10 = &core_owner_count
-    atomadd_d r12, r10, -1     # core_owner_count--
-release_remove:
-    # atomic_add_dram(q_low + 20, LOCK_DECREMENT)
-    # rebuild LOCK_DECREMENT = 0x7FFFFFFF
-    add r10, r3, 20             # r10 = &lock
-    atomadd_d r12, r10, 8192     # release lock
-
-    # atomic_add_dram(q_low + 16, 1)
-    add r10, r3, 16             # r10 = &now_serving
-    and r5, r5, 0
-    add r5, r5, 1
-    atomadd_d r12, r10, r5     # advance now_serving
-
-    beq r15, r15, RETURN_FROM_CORE_DRAM_QUEUE, true
-    
-
-ADD_TO_RAY_QUEUE_DRAM:
-# ;     set_address_bits(q_high);
-    lw r2, RAY_QUEUE_HIGH   # ASSUME: r2 = q_high
-    lw r3, RAY_QUEUE_LOW    # r3 = q_low
-    setmembits r2
-# ;     uint32_t my_ticket = atomic_add_dram(q_low + 12, 1);
-    add r4, r3, 12
-    atomadd_d r5, r4, 1
-ADD_TICKET_WAIT:
-# ;     uint32_t now_serving = load_dram_word(q_low + 16)
-# ;     if (now_serving != my_ticket) <- should be while
-# ;     {
-# ;         now_serving = load_dram_word(q_low + 16)
-# ;     }
-    lw_d r4, r3, 16
-    bne r4, r5, ADD_TICKET_WAIT, true
-
-# ;     int32_t lock_val = atomic_add_dram(q_low + 20, -LOCK_DECREMENT);
-# ;     while (lock_val != -LOCK_DECREMENT)
-# ;     {
-# ;         lock_val = load_dram_word(q_low + 20);
-# ;     }
-    add r4, r3, 20
-    and r5, r5, 0
-    add r5, r5, -8192
-    atomadd_d r15, r4, r5
-LOCKING_BULLSHIT_INSERT:
-    lw_d r9, r4, 0
-    bne r5, r9, LOCKING_BULLSHIT_INSERT, true
-    # uint32_t slots_base = q_low + 28
-    add r6, r3, 28              # r6 = slots_base
-
-    # uint32_t i = 0
-    and r8, r8, 0               # r8 = i = 0
-
-    # core_id = r15 >> 4
-    srl r9, r15, 4              # r9 = core_id
-    lw_d r4, r4, 4    # r4 = owner_count
-
-    sll r4, r4, 1
-    add r6, r6, r4
-    srl r12, r15, 4
-    # last_val = load_dram_half(last_slot_addr)
-    sh_d r12, r6, 0           # r12 = last_val
-
-    # atomic_add_dram(q_low + 24, -1)
-    add r10, r3, 24             # r10 = &core_owner_count
-    atomadd_d r12, r10, 1     # core_owner_count--
-    # atomic_add_dram(q_low + 20, LOCK_DECREMENT)
-    # rebuild LOCK_DECREMENT = 0x7FFFFFFF
-RELEASE_INSERT_LOCK:
-    add r10, r3, 20             # r10 = &lock
-    atomadd_d r12, r10, 8192     # release lock
-
-    # atomic_add_dram(q_low + 16, 1)
-    add r10, r3, 16             # r10 = &now_serving
-    and r5, r5, 0
-    add r5, r5, 1
-    atomadd_d r12, r10, r5     # advance now_serving
-
-    beq r15, r15, RETURN_FROM_INSERT_DRAM_QUEUE, true
-
-
-SWITCH_ROLES_INTERRUPT:
-    add r4, r8, 0                           # r4 = return address (saved from r8 by caller convention)
-    intdis 34                               # disable_interrupts(34)
-    nonblock r7, 34                             # is_value = r7 = nb_recv(channel) (0 if no message waiting)
-    and r14, r14, 0                         # r14 = 0 (zero register)
-    bne r14, r7, CONTINUE_WITH_SWITCH_ROLES_INTERRUPT, true  # if message waiting goto CONTINUE_WITH_SWITCH_ROLES_INTERRUPT
-    intena 34                               # enable_interrupts(channel) (nothing to do)
-    jmp r15, r4                             # return
-CONTINUE_WITH_SWITCH_ROLES_INTERRUPT:
-    block r7, 34                                # switch_core_request = r7 = blocking_recv(channel) (full flit value)
-    # if (self.core_handled->previously_idle == 0)
-    lw r9, PREVIOUSLY_IDLE                  # r9 = self.previously_idle
-    bne r9, r14, UNHANDLED_CORE, false # if previously_idle == 0 goto SWITCH_ROLES_INTERRUPT_DONE
-    #     send_flit(REJECT_CHANGE << 24, switch_core_request >> 4, switch_core_request & 0xF + 16);
-REJECT_CHANGE:
-    # place to remove lock 
-    lw r9, RAY_QUEUE_LOW
-    add r9, r9, 20
-    atomadd_d r10, r9, -1 
-    add r10, r7, 0                      # r10 = switch_core_request
-    add r11, r14, 14                    # r11 = REJECT_CHANGE = 14
-    sll r11, r11, 24                     # r11 = REJECT_CHANGE << 24
-    and r12, r10, 0xF                   # r12 = thread_id = switch_core_request & 0xF
-    add r12, r12, 16                     # r12 = thread_id + 16 (send channel)
-    and r10, r10, 0xFFF0                  # r10 = core_id high nibble
-    sll r10, r10, 8                     
-    srl r10, r10, 6
-    or r10, r10, r12                    # r10 = destination flit
-    sendflit r11, r10                   # send_flit(REJECT_CHANGE << 24, dest) (reject: target core not idle)
-    # enable_interrupts(34);
-    # return;
-    intena 34                               # enable_interrupts(channel)
-    jmp r15, r4                             # return
-UNHANDLED_CORE:
-    # send_flit(ACCEPT_CHANGE << 24 | self.is_branch_core, switch_core_request >> 4, switch_core_request & 0xF + 16);
-    lw r9, IS_BRANCH_CORE
-    and r14, r14, 0
-    beq r9, r14, LEGAL_TO_SWITCH, true
-    lw r9, RAY_QUEUE_HIGH
-    setmembits r9
-    lw r9, RAY_QUEUE_LOW
-    add r9, r9, 20
-GET_READER_LOCK_CORE_CNT:
-    atomadd_d r10, r9, 1
-    blte r14, r10, HAVE_READER_LOCK_CORE_CNT, true
-    atomadd_d r10, r9, -1
-    beq r15, r15, GET_READER_LOCK_CORE_CNT, true
-HAVE_READER_LOCK_CORE_CNT:
-    lw_d r9, r9, 4
-    add r10, r14, 1
-    beq r9, r10, REJECT_CHANGE, false
-    # place to remove lock 
-    lw r9, RAY_QUEUE_LOW
-    add r9, r9, 20
-    atomadd_d r10, r9, -1 
-LEGAL_TO_SWITCH:
-    add r9, r14, LOCAL_QUEUE_FLUSHING
-    atomadd r15, r9, 1
-    add r10, r14, 16 
-WAIT_FOR_FLUSH_READY:
-    lw r9, LOCAL_QUEUE_FLUSHING
-    switchctx
-    bne r10, r9, WAIT_FOR_FLUSH_READY, true
-    add r10, r7, 0                      # r10 = switch_core_request
-    add r11, r14, 13                    # r11 = ACCEPT_CHANGE = 13
-    sll r11, r11, 24                     # r11 = ACCEPT_CHANGE << 24
-    and r12, r10, 0xF                   # r12 = thread_id = switch_core_request & 0xF
-    add r12, r12, 16                     # r12 = thread_id + 16 (send channel)
-    and r10, r10, 0xFFF0                  # r10 = core_id high nibble
-    sll r10, r10, 8                     # r10 = core_id high nibble shifted to channel position
-    srl r10, r10, 6
-    or r10, r10, r12                    # r10 = destination flit
-    sendflit r11, r10                   # send_flit(ACCEPT_CHANGE << 24 | self.is_branch_core, dest) (accept: target core idle)
-    getowner                  # TODO ALex tf is this?
-    # uint32_t type_of_core = blocking_recv(0);
-    beq r15, r15, REMOVE_FROM_RAY_QUEUE_DRAM, true ; # if t0 == t1 then target
-    
-                                # REMOVE CURRENT CORE FROM DRAM QUEUE
-RETURN_FROM_CORE_DRAM_QUEUE:
-    block r10, r14                           # r10 = type_of_core = blocking_recv(0)
-    # if (type_of_core != self.is_branch_core)
-    lw r11, IS_BRANCH_CORE             # r11 = self.is_branch_core
-    beq r10, r11, CORE_TYPE_BRANCH, false # if type_of_core != self.is_branch_core goto SWITCH_ROLES_INTERRUPT_DONE
-    #     uint32_t starting_address = (type_of_core == 1) ? branch_start_of_code : leaf_start_of_code;
-    add r11, r14, 1
-    beq r10, r11, DO_BRANCH_START_OF_CODE, true
-    lw r11, leaf_start_of_code             # r11 = leaf_start_of_code    
-    beq r15, r15, DONE_LOADING_CODE, true
-DO_BRANCH_START_OF_CODE:
-    lw r11, BRANCH_START_OF_CODE   
-    # r11 = starting_address
-DONE_LOADING_CODE:
-    and r12, r12, 0
-    add r12, r12, 17284                     # num_instructions
-    #    for (int i = 0; i < num_instructions; i += 4)
-    and r14, r14, 0             # 0
-    and r9, r9, 0               # i
-FOR_NUM_INSTRUCTIONS:
-    #         uint32_t instruction_to_recv = blocking_recv(0);
-    block r13, r14                           # r13 = instruction_to_recv = blocking_recv(0)
-    #           *(starting_address + i) = instruction_to_recv;
-    sw r13, r11, 0                         # *(starting_address + i) = instruction_to_recv
-    add r11, r11, 4
-    add r9, r9, 4                           # i += 4
-    bgt r12, r9, FOR_NUM_INSTRUCTIONS, true # if i < num_instructions goto FOR_NUM_INSTRUCTIONS
-CORE_TYPE_BRANCH:
-    # uint32_t starting_address = (type_of_core == 1) ? branch_start_of_geometry : leaf_start_of_geometry;
-    add r11, r14, 1
-    and r12, r12, 0
-    bne r10, r11, DONE_LOADING_GEO, true
-    lw r11, LEAF_START_OF_GEO              # r11 = leaf_start_of_geometry
-    add r12, r12, 5678
-    beq r15, r15, DONE_LOADING_GEO, true
-    lw r11, BRANCH_START_OF_GEO             # r11 = branch_start_of_geometry
-    add r12, r12, 8765
-DONE_LOADING_GEO:
-    # for (int i = 0; i < size_of_geo; i += 4)
-    and r14, r14, 0             # 0
-    and r9, r9, 0               # i
-FOR_SIZE_OF_GEO:
-    #     uint32_t word_to_transfer_of_geo = blocking_recv(0);
-    #     *(starting_address + i) = word_to_transfer_of_geo;
-    block r13, r14                           # r13 = word_to_transfer_of_geo = blocking_recv(0)
-    sw r13, r11, 0                         # *(starting_address + i) = word_to_transfer_of_geo
-    add r9, r9, 4                           # i += 4
-    add r11, r11, 4
-    bgt r12, r9, FOR_SIZE_OF_GEO, true     # if i < size_of_geo goto FOR_SIZE_OF_GEO
-    # self.is_branch_core = type_of_core;
-    sw r10, IS_BRANCH_CORE             # self.is_branch_core = type_of_core
-    beq r15, r15, ADD_TO_RAY_QUEUE_DRAM, true
-RETURN_FROM_INSERT_DRAM_QUEUE:
-    relinquish true
-    lw r10, IS_BRANCH_CORE
-    and r14, r14, 0
-    add r11, r14, 1
-    beq r10, r11, 1234, true # if type_of_core == 1 (branch core) goto SWITCH_ROLES_INTERRUPT_DONE
-    beq r15, r15, 4321, true
-
-
-#RYAN VALIDATION START
+    beq r15, r15, download_bvh_tree, true   # AI [183b]: KEEP. Entry point: the bootloader jumps to 0x44 (START_OF_DOWNLOADING_MORE_CODE), not 0x2C. [183] removed it (X1 crashed at 74,575: core ran into the next code and yielded holding getowner)
 
 #LEAF CORE MAIN LOOP START
 
 START_RAY_TRAVERSAL:
     lw r1, ROOT_NODE_ADDRESS         # r1 = node
-    and r8, r8, 0                    # AI [53]: count rays started (was never incremented)
-    add r8, r8, RAYS_PROCESSED
-    atomadd r8, r8, 1
 START_SEARCHING:
     # AI [SL] stackless traversal (STACKLESS_TRAVERSAL_PLAN.md): ray byte 62 = entry direction into node r1:
     #   0 = from the parent (test this node), 1 = back from the left child (go right), 2 = back from the right child (go up).
@@ -475,7 +39,7 @@ SL_ASCEND:                           # leave node r1 upward (miss, leaf done, or
     and r7, r7, 0
     or r8, r7, 0xFFFF
     srl r8, r8, 16                   # r8 = 0x0000FFFF
-    beq r6, r8, SEND_RAY_UP, true    # top of my copy of the tree: hand the ray to its owner (r1 = top node, r7 = 0)
+    beq r6, r8, SEND_RAY_UP, false  # top of my copy of the tree: hand the ray to its owner (r1 = top node, r7 = 0)   AI [285] (Alex): hint true -> false (taken 8.0% of 87145714, Y36 6-18M)
     add r1, r6, 0
     beq r15, r15, START_SEARCHING, true
 SL_TEST:
@@ -485,18 +49,15 @@ SL_TEST:
 
 AABB_INTERSECT_RETURN: #r11 = 1 (hit), 0 (miss), r7 = 0
     # if (hit)
-    beq r11, r7, AABB_MISS, true        #if result == 0 (miss) then AABB_MISS
+    bne r11, r7, AABB_MISS, false  # AI [228]: AABB_INTERSECT now returns r11 = 1 on miss (see AABB_INTERSECT)   AI [285] (Alex): hint true -> false (taken 48.0% of 82339318, Y36 6-18M)
 
     # if result == hit)
     # if (node->tri_count == 0) <- ASSUME RAY -> TRI_INDEX
     lbu r6, r1, 31                      #r6 = node->tri_count   
-    bne r6, r7, IS_LEAF_NODE, true      # if (node->tri_count != 0) then IS_LEAF_NODE
+    bne r6, r7, IS_LEAF_NODE, false  # if (node->tri_count != 0) then IS_LEAF_NODE   AI [285] (Alex): hint true -> false (taken 15.2% of 42836986, Y36 6-18M)
 
 # if (node->tri_count == 0)
 IS_INTERNAL_NODE:
-    # AI fix: ray_depth++ moved to TRAVERSE_OWN_CHILD so forwarded rays carry the node's own depth
-
-# RYAN VALIDATED TRHOUGH HERE
 
     # if (node->node_id != 0xFFFF)
     lw r6, r1, 44                          # r6 = node->node_id 
@@ -512,11 +73,7 @@ IS_INTERNAL_NODE:
     # AI fix: core_owner == 0xFFFF -> REJECT_PATH check moved below SEND_RAY_UP setup
 
 # if core_owner != 0x0000FFFF:
-    # uint16_t ray_send_pending_addr = self.ray_send_pending_addr;
 SEND_RAY_UP:
-    add r8, r7, RAY_SEND_PENDING_ADDR    # r8 = self.ray_send_pending_addr
-    # atomic_add(ray_send_pending_addr, 1)
-    atomadd r15, r8, 1               # r9 = clobber
 
     # standalone slot sentinel init
     # slot = 0xFFFFFFFF  //NEEDS FIX HERE! confirm r4 vs r13 as slot register
@@ -557,21 +114,20 @@ send_ray_loop:
     # uint32_t msg = blocking_receive(self.thread_id + 16);
     block r12, r11                  # r12 = msg
     srl r13, r12, 31                # AI [113]: a late NoC-clone handshake word (bit 31) in my response mailbox: skip it
-    bne r13, r7, CHECK_DATA_MAILBOX, true
+    bne r13, r7, CHECK_DATA_MAILBOX, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 7820921, Y36 6-18M)
 
     # uint32_t header = msg >> 24;
     srl r13, r12, 24                # r13 = header
 
     # if (header == ack_ray)  -- ack_ray = 5
     add r11, r7, 5                 # r11 = 5 (ack_ray)
-    bne r13, r11, REJECT_PATH, true
+    bne r13, r11, REJECT_PATH, false  # AI [285] (Alex): hint true -> false (taken 0.8% of 7820920, Y36 6-18M)
 
     # ACK path: for (i = 0; i < 16; i++) send_packet(ray[i], core_owner, mailbox)
     srl r9, r12, 4
     sll r9, r9, 19
     srl r9, r9, 13    
     and r11, r12, 0xF               # r11 = dest mailbox from ack msg low nibble
-    add r11, r11, 0                 # AI fix: data goes to the 16-deep data mailbox (thread_id), not 16+thread_id (1-deep response mailbox)
     or r9, r9, r11                  # r13 = ray base ptr
 
     lw r7, r0, 0
@@ -607,7 +163,6 @@ send_ray_loop:
     lw r7, r0, 60   
     sendflit r7, r9
 
-
     and r7, r7, 0                   # AI fix: r7 held ray word 60 here, so active_ray was not cleared and every later `beq ..., r7` zero test in the send loop misfired
     sb r7, r0, 63                   # ray->active_ray = 0  (r7=0)
     and r3, r3, 0
@@ -621,26 +176,21 @@ REJECT_PATH:
     lhu r8, r1, 40                  # r8 = node->queue_high_bit_addr
     setmembits r8                   # set address bits to reach node's DRAM stack
     lw r9, r1, 36                   # r9 = node->queue_low_bit_addr
-
-    add r9, r9, 8
-ENSURE_SPACE_IN_QUEUE:
-    add r11, r7, 255               # r11 = 255
-    lw_d r10, r9, 0                # AI fix: peek the count first (test-and-test-and-set), see branch ENSURE_SPACE_IN_QUEUE
-    bgt r10, r11, ENSURE_SPACE_IN_QUEUE, true
-    atomadd_d r10, r9, 1               # r10 = cur_ray_count (count field is -12 from here)
-    blte r10, r11, THERE_EXISTS_SPACE_IN_DRAM_RAY_QUEUE, true   # spin while count > 255
-    atomadd_d r15, r9, -1
-    beq r15, r15, ENSURE_SPACE_IN_QUEUE, true
-THERE_EXISTS_SPACE_IN_DRAM_RAY_QUEUE:
-    add r9, r9, -4                 # r9 = queue base (tail field)
-    atomadd_d r10, r9, 64           # r10 = old tail, advance tail by 64 bytes
-    and r10, r10, 0x3FFF            # r10 = tail & 0x3FFF (ring mask)
-    add r9, r9, 16224                # r11 = queue base + 540 (start of ray slots)
-    add r9, r9, r10               # r11 = write_addr = slot base + tail offset
+    # AI [178] (Alex): per-slot sequence ring, see branch REJECT_PATH. No reservation counter.
+    add r9, r9, 4                   # r9 = &tail
+    atomadd_d r8, r9, 64            # r8 = t = old tail (r8 is free after setmembits)
+    and r10, r10, 0                 # AI [244] (Alex): rule 2: count my contexts inside a push
+    add r10, r10, PUSH_WAIT
+    atomadd r10, r10, 1
+    and r10, r8, 0x3FFF             # r10 = t & 0x3FFF (ring mask)
+    add r9, r9, 16224               # r9 = queue base + 16228 (start of ray slots)
+    add r9, r9, r10                 # r9 = slot = slots + (t & mask)
 
 WAIT_FOR_SLOT_TO_OPEN:
-    lbu_d r10, r9, 63              # r10 = slot[63] (valid byte)
-    bne r10, r7, WAIT_FOR_SLOT_TO_OPEN, true   # spin while slot occupied (r7=0)
+    lw_d r10, r9, 44                # r10 = slot.seq (word 11, the ray's unused check_left)
+    beq r10, r8, RAY_DRAM_WRITE_LOOP, false  # seq == t: the slot is free for this lap   AI [285] (Alex): hint true -> false (taken 12.9% of 1652893, Y36 6-18M)
+    jmp r13, RELAX                  # AI [178] (Alex): relax() = 3 switchctx between far re-reads
+    beq r15, r15, WAIT_FOR_SLOT_TO_OPEN, true
 RAY_DRAM_WRITE_LOOP:
     lw r10, r0, 0                  # r10 = ray word i
     sw_d r10, r9, 0                # write to DRAM slot
@@ -664,8 +214,7 @@ RAY_DRAM_WRITE_LOOP:
     sw_d r10, r9, 36                # write to DRAM slot
     lw r10, r0, 40                  # r10 = ray word i
     sw_d r10, r9, 40                # write to DRAM slot
-    lw r10, r0, 44                  # r10 = ray word i
-    sw_d r10, r9, 44                # write to DRAM slot
+                                    # AI [178]: word 44 is the slot's seq: not written with ray data
     lw r10, r0, 48                  # r10 = ray word i
     sw_d r10, r9, 48                # write to DRAM slot
     lw r10, r0, 52                  # r10 = ray word i
@@ -677,19 +226,17 @@ RAY_DRAM_WRITE_LOOP:
     and r14, r14, 0
     sb r14, r0, 63
 
+    add r8, r8, 1                   # AI [178] (Alex): publish: store seq = t + 1
+    sw_d r8, r9, 44                 #   (after the 15 stores, same target: in order)
     lw r9, r1, 36                   # r9 = queue_low_bit_addr (reload)
-    add r9, r9, 20                  # r9 = &lock field (offset 20 from queue base)
+    add r9, r9, 8                   # AI [178]: r9 = &count
+    atomadd_d r15, r9, 1            # announce: count++ (count = published rays not yet claimed)
+    add r10, r14, PUSH_WAIT         # AI [244]: published: this context leaves the push (r14 = 0)
+    atomadd r10, r10, -1
+    add r9, r9, 12                  # r9 = &lock field (offset 20 from queue base)
 
-ENSURE_NO_WRITERS:
-    lw_d r10, r9, 0                 # AI fix [66]: peek first while a writer holds the lock (see branch ENSURE_NO_WRITERS); r7 = 0 here
-    bgt r7, r10, ENSURE_NO_WRITERS, true
-    atomadd_d r10, r9, 1            # r10 = old lock value, increment
-    blte r7, r10, SKIP_UNDO_LOCK, true  # AI fix: proceed if old >= 0 (no writer), like the branch. Was `beq` (old == 0 only), so concurrent readers
-                                        #   kept retrying, and any leaked reader blocked all leaf spills to that queue
-    atomadd_d r11, r9, -1           # undo our increment
-    beq r15, r15, ENSURE_NO_WRITERS, true        # retry claim
+ENSURE_NO_WRITERS:                  # AI [221] (Alex): no reader lock any more (see branch ENSURE_NO_WRITERS)
 
-SKIP_UNDO_LOCK:
     lw r11, r1, 44                  # AI [140] (Alex): an imported branch stub (node_id + 8192, bit 13) points at the branch's receiver
     srl r11, r11, 13                #   queue, whose header has no owner list (the owners live in the main queue header, 32612 bytes
     beq r11, r7, OWNER_LIST_OK, true #   below). Reading the receiver header gave owner_count 0 -> NO_OWNER -> core_owner = 0xFFFF on
@@ -713,7 +260,9 @@ SKIP_BUMP:
     sll r13, r13, 1                 # r12 = idx * 2 (uint16 slots)
     add r9, r9, r13                 # r9 = &core_slots[idx]
     lh_d r11, r9, 8                # r10 = core_to_cache (core_slots at +28 from lock field)
-    beq r11, r12, NO_OWNER, true
+    srl r10, r11, 13                # AI [221] (Alex): only a core id 0..8191 is a valid pick (see branch)
+    bne r10, r7, NO_OWNER, false  # (r7 = 0, r10 is reloaded in NO_OWNER)   AI [285] (Alex): hint true -> false (taken 0.0% of 72725, Y36 6-18M)
+    beq r11, r12, NO_OWNER, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 72725, Y36 6-18M)
     sh r11, r1, 34                  # node->core_owner = core_to_cache
     beq r15, r15, SKIP_EMERGENCY_ENQUEUE, true
 
@@ -723,13 +272,23 @@ NO_OWNER:
     sh r11, r1, 34                  # node->core_owner = 0xFFFF
     lw r9, r1, 36                   # AI [95] emergency-queue producer (re-enabled). r9 = queue base (membits are still this queue's)
     lw_d r10, r9, 24                # owner_count
-    bne r10, r7, SKIP_EMERGENCY_ENQUEUE, true   # owners exist (self-pick fallback): nothing to do
+    bne r10, r7, SKIP_EMERGENCY_ENQUEUE, false  # owners exist (self-pick fallback): nothing to do   AI [285] (Alex): hint true -> false (taken 0.0% of 140031, Y36 6-18M)
+    lw r11, r1, 44                  # AI [234] (Alex): a ray that lands in an OWNERLESS queue leaves the in-flight count (-1); the core
+    srl r11, r11, 13                #   that later takes the queue over adds its waiting rays back (leaf CLONE_REG). Stranded rays no
+    bne r11, r7, NO_OWNER_NOSUB, false  # longer use up the 150K budget. Not for an imported branch stub (node_id + 8192): its receiver   AI [285] (Alex): hint true -> false (taken 0.0% of 140027, Y36 6-18M)
+    lw r11, RAYS_IN_FLIGHT_HIGH     #   header has no owner list, so the 0 owners read above is not real (r7 = 0 here)
+    setmembits r11
+    lw r11, RAYS_IN_FLIGHT_LOW
+    atomadd_d r15, r11, -1
+    lhu r11, r1, 40                 # back to this queue's membits (r9 = queue base is read again below)
+    setmembits r11
+NO_OWNER_NOSUB:
     lw_d r10, r9, 8                 # rays waiting (count at +8; the branch read -12 = the lock field's -12, wrong after the reload)
     lw r11, EMERG_MIN_RAYS
     blte r10, r11, SKIP_EMERGENCY_ENQUEUE, true
     lw r11, r1, 44                  # AI fix [118]: no emergency for an imported branch stub (node_id + 8192). Its queue address is the
     srl r11, r11, 13                #   branch's receiver queue, whose header has no owner list (owners live in the main queue header),
-    bne r11, r7, SKIP_EMERGENCY_ENQUEUE, true   #   so owner_count read 0 every time, and q = node_id + 8192 indexed past the template table:
+    bne r11, r7, SKIP_EMERGENCY_ENQUEUE, false  # so owner_count read 0 every time, and q = node_id + 8192 indexed past the template table:   AI [285] (Alex): hint true -> false (taken 0.0% of 25461, Y36 6-18M)
                                     #   donors booted an all-zero entry (leaf firmware, node 0) and looped forever in FIND_BRANCH_NODE
                                     #   holding getowner (run 86: 358 frozen cores, run 84 ~470).
     lw r9, EMERGENCY_QUEUE_HIGH     # stack 0: emergency queue and the per-queue flag table
@@ -740,35 +299,36 @@ NO_OWNER:
     add r12, r12, r11               # &flag[q] (was queue+16924, inside the ray slots)
     atomadd_d r10, r12, 1
     bne r10, r7, EMERG_DONE, true   # already queued, or a core is on its way
-    lw r9, EMERGENCY_QUEUE_LOW
-    add r9, r9, 8                   # &count
-    atomadd_d r10, r9, 1            # old count
-    add r11, r7, 64
-    bgt r11, r10, EMERG_CLAIM, true
-    atomadd_d r11, r9, -1           # full: undo and clear the flag (was: spin forever holding this queue's reader lock); the next spill retries
-    sw_d r7, r12, 0
-    beq r15, r15, EMERG_DONE, true
-EMERG_CLAIM:
-    add r9, r9, -4                  # &tail
-    atomadd_d r10, r9, 4            # old tail
-    and r10, r10, 0xFF              # 64 slots x 4 bytes
+    lw r9, EMERGENCY_QUEUE_LOW      # AI [179] (Alex): emergency queue as a per-slot sequence ring (as [178]). Entry = {q u16 at +0,
+    add r9, r9, 4                   #   seq u16 at +2} (was valid u8 at +2): seq counts entries, s = t / 4 mod 2^16; 8192 entries.
+    atomadd_d r10, r9, 4            # t = old tail (bytes); no reservation on count
+    srl r12, r10, 2                 # s = t / 4 (r12 = &flag is no longer needed)
+    sll r12, r12, 16
+    srl r12, r12, 16                # s mod 2^16
+    and r10, r10, 0x7FFF            # AI [162]: 8192 slots x 4 bytes (was 64)
     add r9, r9, r10
     add r9, r9, 8                   # slots start at base+12 (was base+8 = the count field)
 EMERG_SLOT_WAIT:
-    lbu_d r11, r9, 2
-    bne r11, r7, EMERG_SLOT_WAIT, true
-    lw r11, r1, 44
-    sh_d r11, r9, 0                 # slot.q
-    add r11, r7, 1
-    sb_d r11, r9, 2                 # slot.valid = 1
+    lhu_d r11, r9, 2                # seq
+    beq r11, r12, EMERG_SLOT_MINE, true
+    jmp r13, RELAX                  # AI [179]: relax() = 3 switchctx
+    beq r15, r15, EMERG_SLOT_WAIT, true
+EMERG_SLOT_MINE:
+    lw r11, r1, 44                  # q
+    sll r11, r11, 16                # AI [179]: q to 16 bits (the old sh_d stored only the low half; now it shares a word with seq)
+    srl r11, r11, 16
+    add r12, r12, 1                 # AI [179] (Alex): publish with a plain store of the whole entry: {q, seq = s + 1}
+    sll r12, r12, 16                #   (s + 1 = 2^16 wraps to 0 here, same as the 16-bit seq)
+    or r12, r12, r11
+    sw_d r12, r9, 0                 # slot = q | (s + 1) << 16
+    lw r9, EMERGENCY_QUEUE_LOW
+    add r9, r9, 8
+    atomadd_d r15, r9, 1            # announce: count++
 EMERG_DONE:
     lhu r9, r1, 40                  # restore this queue's membits for the lock release below
     setmembits r9
 
 SKIP_EMERGENCY_ENQUEUE:
-    lw r9, r1, 36                   # r9 = queue_low_bit_addr
-    add r9, r9, 20                  # r9 = &lock field
-    atomadd_d r11, r9, -1           # release lock (decrement back)
     sb r7, r0, 63                   # ray->active_ray = 0  (r7=0)
     and r3, r3, 0
     add r3, r3, 1                   # r3 = sent = 1
@@ -818,65 +378,14 @@ CHECK_DATA_MAILBOX:
 CHECK_INTERRUPT_MAILBOX:
     beq r15, r15, SKIP_INTERRUPT_MAILBOX, true   # AI [146] (Alex): a sending context no longer polls 32 (it rejected every request it took).
                                     #   Context 15 (IRQ_CTX) and yielding workers serve 32/33 through EAT_RAY_INTERRUPT, so two contexts can both send.
-    nonblock r11, 32
-    beq r11, r7, SKIP_INTERRUPT_MAILBOX, true
-    block r11, 32
-    srl r12, r11, 17
-    lw r6, ROOT_NODE_ID
-    bne r12, r12, CORRECT_NODE_ID, true     # AI fix: never taken -> always reject while in the send loop (its space check was inverted and accepted rays skipped the word-40 setup)
-SEND_REJECT_RAY_MSG:
-    add r12, r7, 8
-    sll r12, r12, 24 
-    srl r13, r11, 4
-    sll r13, r13, 19
-    srl r13, r13, 13
-    and r11, r11, 0xF
-    add r11, r11, 16
-    or r13, r13, r11
-    sendflit r12, r13
-    beq r15, r15, SKIP_INTERRUPT_MAILBOX, true
-
-#UNCONDITIONAL JUMP
-
-CORRECT_NODE_ID:
-    lbu r10, r0, 63
-    bne r10, r7, NO_ROOM_IN_RAY_SLOT, true
-    add r4, r0, 0
-    beq r15, r15, SEND_ACK_PACKET, true
-NO_ROOM_IN_RAY_SLOT:
-    add r10, r7, RAY_QUEUE_CNT
-    atomadd r5, r10, 1
-    add r6, r7, 31
-    blte r6, r5, SPACE_IN_QUEUE_RAY_SEND, true
-    atomadd r15, r10, -1
-    beq r15, r15, SEND_REJECT_RAY_MSG, true
-SPACE_IN_QUEUE_RAY_SEND:
-    add r10, r10, -4
-    atomadd r6, r10, 64
-    and r6, r6, 0x7FF
-    add r10, r10, r6
-    add r4, r10, 8
-SEND_ACK_PACKET:
-    add r12, r7, 5
-    sll r12, r12, 24
-    or r12, r12, r15
-    srl r13, r11, 4
-    sll r13, r13, 19
-    srl r13, r13, 13
-    and r11, r11, 0xF
-    add r11, r11, 16
-    or r13, r13, r11
-    sendflit r12, r13
  
 #UNCONDITIONAL JMP
 
 SKIP_INTERRUPT_MAILBOX:
     or r12, r12, 0xFFFF
     bne r12, r4, send_ray_loop, false
-    beq r3, r7, send_ray_loop, false
+    beq r3, r7, send_ray_loop, true  # AI [285] (Alex): hint false -> true (taken 76.1% of 33412055, Y36 6-18M)
     intena 32
-    add r3, r7, RAY_SEND_PENDING 
-    atomadd r15, r3, -1
     beq r15, r15, ray_done, true
 TRAVERSE_OWN_CHILD:
     and r2, r2, 0                   # AI [SL]: enter the left child from its parent
@@ -909,8 +418,6 @@ AABB_MISS:
     beq r15, r15, SL_ASCEND, true    # AI [SL]: was: set the parent's visited bit, depth--, go to the parent
 
 #UNCONDITIONAL BRANCH
-
-#RYAN VALIDATED STARTS
 
 # if (left_bitfield_check | right_bitfield_check) != 0
 
@@ -961,33 +468,27 @@ SHADOW_RAY_OCCLUDED:
     setmembits r10
     lw r11, RAYS_COMPLETED_LOW
     atomadd_d r15, r11, 1
+    lw r10, RAYS_IN_FLIGHT_HIGH         # AI [163] (Alex): this ray is done: rays in flight -1
+    setmembits r10
+    lw r11, RAYS_IN_FLIGHT_LOW
+    atomadd_d r15, r11, -1
 
     # ray->active_ray = 0;
     and r7, r7, 0                   #r7 = 0
     sb r7, r0, 63                   # ray->active_ray = 0 (r7=0)
 
-#RYAN VALIDATED ENDS
-
 ray_done:                                # AI [115]: removed `intena 34` here ([102b]): context 15 serves NoC clone requests
     # ; if (ray->active_ray == 1) { goto start_ray_traversal; }
     and r7, r7, 0
     lb r8, r0, 63
-    bne r8, r7, START_RAY_TRAVERSAL, true
+    bne r8, r7, START_RAY_TRAVERSAL, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 204869583, Y36 6-18M)
 
     # yield();
     yield r8
     and r7, r7, 0  # AI fix: re-zero after yield (EAT_RAY_INTERRUPT may run at any yield and clobbers r4, r6-r14)
-    getclk r9                            # AI [143] (Alex): a ray just left this context (sent or finished): busy = a reject within the
-    lw r10, REJ_LAST_TS                  #   last IDLE_WINDOW and >= 2 rejects in the current streak. Cooldown checked here in SRAM first
-    sub r10, r9, r10                     #   (CLONE_REQUEST starts with a DRAM read), and REJ_CNT is cleared so one streak asks once.
-    lw r11, IDLE_WINDOW
-    blte r11, r10, RD_REJ_DONE, true
-    lw r10, REJ_CNT
-    add r11, r7, 1
-    blte r10, r11, RD_REJ_DONE, true
-    lw r10, CLONE_NEXT_REQ
-    bgt r10, r9, RD_REJ_DONE, true
-    sw r7, REJ_CNT
+    lw r10, NL_WANT_REQ                  # AI [198] (Alex): context 15's controller asked for help: send the request from here
+    beq r10, r7, RD_REJ_DONE, true
+    sw r7, NL_WANT_REQ
     jmp r8, CLONE_REQUEST                # uses r9-r14 and the link (r8) only; r7 stays 0; returns with membits = RAY_QUEUE_HIGH
 RD_REJ_DONE:
 
@@ -1000,42 +501,31 @@ RD_REJ_DONE:
     lw r9, r8, 0           # r9 = local_ray_count
 
     # if (local_ray_count > 0) { ... }
-    and r7, r7, 0
-    blte r9, r7, NEGATIVE_RAY_COUNT, false
+    blte r9, r7, NEGATIVE_RAY_COUNT, true  # AI [285] (Alex): hint false -> true (taken 92.2% of 204829789, Y36 6-18M)
     
-    # uint32_t old_count = atomic_add(local_queue_addr + 8, -1);
-    atomadd r10, r8, -1          # r10 = old_count, decrement local_ray_count
-    bgt r10, r7, CHECK_SRAM_HEAD, true
-    atomadd r10, r8, 1          # r10 = old_count, decrement local_ray_count
-    beq r15, r15, CHECK_DRAM_QUEUE, true
-CHECK_SRAM_HEAD:
-    # uint32_t head = atomic_add(local_queue_addr, 64);
-    and r7, r7, 0
-    add r8, r7, RAY_QUEUE_HEAD   # AI fix: r8 = &RAY_QUEUE_HEAD (was `lw r8, RAY_QUEUE_HEAD`, the head VALUE used as an address -> atomadd on SRAM 0)
-    add r7, r7, 64
-    atomadd r10, r8, r7          # r10 = head, advance head by 64 bytes
-    and r7, r7, 0
-    # head = head & 0x000007FF; // 32 slots * 64 bytes = 1024
-    and r10, r10, 0x3FF          # r10 = head & 0x3FF  AI fix: 16-slot ring to match EAT_RAY_INTERRUPT's insertion mask/capacity (was 0x7FF)
-    # uint32_t ray_src = local_queue_addr + 12 + head;
-    add r10, r10, 12             # r10 = local_queue_addr + 12 + head (ray slot address)
-    add r10, r10, r8
-    add r3, r10, 0                  # AI fix [83]: wait until the intake handler has written the whole slot (byte 63 = 1); r3 survives yields (the leaf handler clobbers r5)
-LOCAL_SLOT_WAIT:
-    lbu r12, r3, 63
-    and r7, r7, 0
-    bne r12, r7, LOCAL_SLOT_OK, true
-    yield r8
-    beq r15, r15, LOCAL_SLOT_WAIT, true
-LOCAL_SLOT_OK:
-    add r10, r3, 0
+    add r10, r8, 4                  # AI [270] (Alex): try_pop (see branch). r8 = RAY_QUEUE_CNT, slots at RAY_QUEUE_HEAD + 12
+    add r3, r8, 1028                # end of the 16 slots
+LQ_POP_SCAN:
+    lw r12, r10, 44                 # peek the state (published and unclaimed = 65)
+    add r6, r7, 65
+    bne r12, r6, LQ_POP_NEXT, true
+    add r11, r10, 44
+    atomadd r12, r11, 4096          # try to claim
+    beq r12, r6, LOCAL_SLOT_OK, true
+    atomadd r12, r11, -4096         # lost the race: undo
+LQ_POP_NEXT:
+    add r10, r10, 64
+    bgt r3, r10, LQ_POP_SCAN, true
+    beq r15, r15, CHECK_DRAM_QUEUE, true  # nothing published (a false "empty" is allowed)
+LOCAL_SLOT_OK:                      # r10 = my slot
+    add r3, r10, 0
     and r7, r7, 0
     # int ray_index = ray;
     add r11, r0, 0
     and r7, r7, 0
     add r6, r7, 16
 RAY_UPDATE_LOOP:
-    beq r7, r6, RAY_UPDATE_LOOP_DONE, true
+    beq r7, r6, RAY_UPDATE_LOOP_DONE, false  # AI [285] (Alex): hint true -> false (taken 5.9% of 137832388, Y36 6-18M)
     # uint32_t ray_word = *(ray_src);
     lw r12, r10, 0
     # *(ray_index) = ray_word;
@@ -1048,10 +538,9 @@ RAY_UPDATE_LOOP:
     beq r15, r15, RAY_UPDATE_LOOP, true
 RAY_UPDATE_LOOP_DONE:
     and r7, r7, 0
-    # *(ray_src - 1) = 0;
-    sb r7, r10, -1
-    add r8, r7, RAY_QUEUE_HEAD      # AI fix [124]: only now give the slot back to producers (used--), after the copy
-    add r8, r8, 2072
+    add r8, r3, 44                  # AI [270]: free the slot: remove my claims (1 + 64 + 4096)
+    atomadd r8, r8, -4161
+    add r8, r7, RAY_QUEUE_CNT       # AI [270]: count--
     atomadd r8, r8, -1
     # ray->leaf_node_starting_point = self.branch_local_leaf_index;
     lw r8, ROOT_NODE_ID             # AI fix: word 40 = 0x80000000 | node_id marks a ray that will return to the parent branch's
@@ -1063,20 +552,23 @@ RAY_UPDATE_LOOP_DONE:
     add r7, r7, 1
     sb r7, r0, 63           # ray->active_ray = 1 (r7=0)
     lw r1, ROOT_NODE_ADDRESS
-    add r1, r1, 0
     # goto start_ray_traversal;
     beq r15, r15, START_RAY_TRAVERSAL, true
 NEGATIVE_RAY_COUNT:
     # uint8_t flushing_queue = *(self.local_queue_flushing);
     lw r8, LOCAL_QUEUE_FLUSHING # r8 = local_queue_flushing (AI [62]: the value; the old `lbu r8, r8, 0` then read SRAM[value])
     # if (flushing_queue != 0){ goto inf_loop; }
-    and r7, r7, 0
-    bne r8, r7, FLUSH_PARK, true      # AI [63]: was INF_LOOP (never resumed)
+    bne r8, r7, FLUSH_PARK, false  # AI [63]: was INF_LOOP (never resumed)   AI [285] (Alex): hint true -> false (taken 0.1% of 188834873, Y36 6-18M)
 CHECK_DRAM_QUEUE:
     # yield();
     yield r8
+    getclk r9                            # AI [258] (Alex): adaptive empty-poll back-off per core (leaf only). An empty poll sets the
+    lw r10, POLL_EMPTY_TS                #   window to 64 cycles (if 0) or doubles it, up to 1024; any poll that finds rays resets it to 0.
+    sub r10, r9, r10                     #   A context skips the DRAM read while the last empty poll is younger than the window. Busy
+    lw r7, POLL_WIN                      #   queues never back off; dead ones decay to one read per core per 1024 cycles. ([251]'s fixed
+    bgt r7, r10, NO_DRAM_RAYS, false     #   2048 left half the idle-loop contexts waiting while rays sat in DRAM: Y17 7.23M.)
     # int queue_address_low = self.ray_queue_address_low;
-    lw r9, RAY_QUEUE_LOW # TODO Alex what is this
+    lw r9, RAY_QUEUE_LOW # r9 = low address word of my node's DRAM ray queue
     # int queue_address_high = self.ray_queue_address_high;
     lw r10, RAY_QUEUE_HIGH
     # set_address_bits(queue_address_high);
@@ -1087,27 +579,60 @@ CHECK_DRAM_QUEUE:
 
     # if (cur_ray_count > 0) { ... }
     and r7, r7, 0
-    blte r11, r7, NO_DRAM_RAYS, false
+    bgt r11, r7, CDQ_RAYS, false  # AI [258]: rays waiting: reset the window below   AI [285] (Alex): hint true -> false (taken 4.2% of 114197736, Y36 6-18M)
+    getclk r10                           # AI [258]: empty: note the time and grow the window
+    sw r10, POLL_EMPTY_TS
+    lw r10, POLL_WIN
+    add r10, r10, r10                    #   double
+    bne r10, r7, CDQ_WIN_NONZERO, true
+    add r10, r7, 64                      #   was 0: start at 64 (r7 = 0)
+CDQ_WIN_NONZERO:
+    add r11, r7, 1024                    #   cap 1024 (r11 = count <= 0, not needed)
+    blte r10, r11, CDQ_WIN_STORE, false  # AI [285] (Alex): hint true -> false (taken 5.9% of 109351101, Y36 6-18M)
+    add r10, r11, 0
+CDQ_WIN_STORE:
+    sw r10, POLL_WIN
+    beq r15, r15, NO_DRAM_RAYS, true
+CDQ_RAYS:
+    sw r7, POLL_WIN                      # AI [258]: rays: window 0 (r7 stays 0)
 
-    #     if (cur_ray_count >= 256) { ... }
+    # if (backlog > 128 rays) { ... }
+    lw_d r10, r9, -4                # AI [238] (Alex): "full" = backlog (tail - head), not count (count never exceeds the 256 published
+    lw_d r11, r9, -8                #   slots, so it missed producers waiting for a slot). r9 = queue_address_low + 8.
+    sub r10, r10, r11               #   r10 = tail - head (bytes, 64 per ray)
+    add r7, r7, 8192                # AI [244] (Alex): busy when the backlog exceeds 128 rays (was 256; r7 = 0 here)
+    blte r10, r7, DONT_ASK_FOR_HELP, true   # at most 128 rays: no streak entry
+    getclk r9                       # AI [231] (Alex, Y1): BUSY: 3 pulls with a backlog over 128 rays within Y1_PULL_WIN (50K) -> ask
+    lw r10, PULL_T1                 #   for help. PULL_T1/PULL_T2 = times of the two previous full pulls (SRAM only, no yield).
+    lw r11, PULL_T2
+    sw r11, PULL_T1
+    sw r9, PULL_T2
     and r7, r7, 0
-    add r7, r7, 192                 # AI [55]: was 256 (see branch)
-    blte r11, r7, CHECK_CUR_RAY_COUNT, true   # AI [56]: below the threshold just pull (was: reset the streak at DONT_ASK_FOR_HELP)
-    # uint32_t num_times_pulled_from_full_queue = atomic_add(pulled_from_full_queue_address, 1);
-    and r9, r9, 0
-    add r9, r9, PULLED_FROM_FULL_QUEUE_CNT
-    atomadd r9, r9, 1           # r9 = old count, increment
-    # if (num_times_pulled_from_full_queue > BRANCH_BUSY_THRESHOLD)
-    lw r7, CLONE_BUSY_PULLS         # AI [53]: busy threshold (was -1 = disabled)
-    blteu r9, r7, CHECK_CUR_RAY_COUNT, true  # AI: unsigned compare so the 0xFFFFFFFF threshold is never exceeded
-    jmp r8, CLONE_REQUEST           # AI [53]: was `jmp r15, SEARCH_FOR_IDLE_CORES` (no link). Returns to DONT_ASK_FOR_HELP.
+    beq r10, r7, CHECK_CUR_RAY_COUNT, true   # fewer than 3 so far (r7 = 0 on every path from here)
+    sub r10, r9, r10
+    lw r11, Y1_PULL_WIN
+    blte r11, r10, CHECK_CUR_RAY_COUNT, false  # the 3rd-last is older than the window   AI [285] (Alex): hint true -> false (taken 2.1% of 21801, Y36 6-18M)
+    sw r7, PULL_T1                  # start over after asking
+    sw r7, PULL_T2
+    lw r9, RAY_QUEUE_LOW                 # AI [244g] (Alex): post in proportion to need: p = min(1, backlog per owner / 64 rays).
+    lw_d r10, r9, 4                      #   A hammered node (64+ rays per owner) posts from every owner at every trigger; a node just
+    lw_d r11, r9, 0                      #   over the line posts rarely. Test: owners * rand12 < backlog bytes (64 B per ray).
+    sub r10, r10, r11                    #   r10 = backlog bytes (main queue)
+    lw_d r11, r9, 24                     #   r11 = owners
+    getclk r12
+    sll r13, r15, 7
+    xor r12, r12, r13
+    srl r13, r12, 11
+    xor r12, r12, r13
+    and r12, r12, 0xFFF                  #   rand12
+    mul r11, r11, r12
+    bgt r11, r10, DONT_ASK_FOR_HELP, false  # AI [285] (Alex): hint true -> false (taken 7.6% of 21352, Y36 6-18M)
+    jmp r8, CLONE_REQUEST           # uses r9-r14 and the link (r8) only; r7 stays 0
 DONT_ASK_FOR_HELP:
-    # *(self->pulled_from_full_queue_address) = 0;
     and r7, r7, 0
-    sw r7, PULLED_FROM_FULL_QUEUE_CNT
 CHECK_CUR_RAY_COUNT:
     # int cur_ray_count_check = atomic_add_dram(queue_address_low + 8, -1);
-    lw r9, RAY_QUEUE_LOW # TODO Alex what is this
+    lw r9, RAY_QUEUE_LOW # r9 = low address word of my node's DRAM ray queue
     add r9, r9, 8           # r9 = queue_address_low + 8
     atomadd_d r11, r9, -1       # r11 = cur_ray_count_check, decrement    
     #if (cur_ray_count_check <= 0)
@@ -1116,16 +641,17 @@ CHECK_CUR_RAY_COUNT:
     #     goto ray_done;
     # }
     and r7, r7, 0
-    bgt r11, r7, PROCEED_TO_READ_RAY, true
+    bgt r11, r7, PROCEED_TO_READ_RAY, false  # AI [285] (Alex): hint true -> false (taken 9.5% of 4846723, Y36 6-18M)
 
     atomadd_d r11, r9, 1
     beq r15, r15, ray_done, true
 PROCEED_TO_READ_RAY:
     # int head = atomic_add_dram(queue_address_low, 64);
-    lw r9, RAY_QUEUE_LOW # TODO Alex what is this
+    lw r9, RAY_QUEUE_LOW # r9 = low address word of my node's DRAM ray queue
     and r7, r7, 0
     add r7, r7, 64
     atomadd_d r10, r9, r7       # r10 = head, advance head by 64 bytes
+    add r8, r10, 1              # AI [178]: r8 = t + 1, the published seq to wait for (r8 is reloaded below)
 
     # queue_address_low = queue_address_low + 536; // skip header + core_slots to ray data
     add r9, r9, 16228                 # r9 = queue_address_low + 536 (start of ray slots)
@@ -1135,15 +661,11 @@ PROCEED_TO_READ_RAY:
     add r9, r9, r10               # r9 = queue_address_low + 536 + head (ray slot address)
 
 WAIT_FOR_WRITE:
-    # int ready = load_dram_byte(queue_address_low + 63);
-    add r10, r9, 63              # r10 = queue_address_low + 63
-    lbu_d r10, r10, 0              # r10 = ready byte
-    # if (ready == 0)
-    # {
-    #    goto wait_for_write;
-    # }
-    and r7, r7, 0
-    beq r10, r7, WAIT_FOR_WRITE, true   # r7=0, spin while not ready
+    lw_d r10, r9, 44             # AI [178]: slot.seq (was the valid byte at +63)
+    beq r10, r8, WFW_READY, true # published: copy it
+    jmp r13, RELAX                  # AI [178] (Alex): relax() = 3 switchctx between far re-reads
+    beq r15, r15, WAIT_FOR_WRITE, true
+WFW_READY:
 
     # int ray_index = ray;
     add r11, r0, 0
@@ -1156,7 +678,7 @@ WRITE_TO_RAY_IDX_LOOP:
     #     queue_address_low = queue_address_low + 4;
     #     ray_index = ray_index + 4;
     # }
-    beq r7, r6, WRITE_TO_RAY_IDX_LOOP_DONE, true
+    beq r7, r6, WRITE_TO_RAY_IDX_LOOP_DONE, false  # AI [285] (Alex): hint true -> false (taken 5.9% of 7836338, Y36 6-18M)
 
     lw_d r12, r9, 0           # r12 = load_dram_word(queue_address_low)
     sw r12, r11, 0         # *(ray_index) = ray_word
@@ -1168,9 +690,8 @@ WRITE_TO_RAY_IDX_LOOP_DONE:
     lw r1, ROOT_NODE_ADDRESS
     and r7, r7, 0           # AI fix: r7 was 16 (loop counter), so the slot's ready byte was set to 16 instead of cleared
     # write_dram_byte(queue_address_low - 1, 0); // mark consumed
-    add r9, r9, -1          # r9 = queue_address_low - 1
-    sb_d r7, r9, 0           # write 0 to ready byte to mark consumed
-    add r9, r9, 1           # restore r9 to point to start of ray slot
+    add r8, r8, 16383       # AI [178] (Alex): free the slot for the next lap: store seq = t + 1 + 16383 = t + 16384
+    sw_d r8, r9, -20        #   (r9 = slot + 64 after the copy; was: clear the valid byte)
     # ray->leaf_node_starting_point = self.branch_local_leaf_index;
     lw r8, ROOT_NODE_ID             # AI fix: word 40 = 0x80000000 | node_id marks a ray that will return to the parent branch's
     or r12, r12, 0xFFFF             #   receiver half, which resumes above its treelet. Was BRANCH_LOCAL_LEAF_INDEX (never computed, -1).
@@ -1180,72 +701,40 @@ WRITE_TO_RAY_IDX_LOOP_DONE:
     # goto start_ray_traversal;   
     beq r15, r15, START_RAY_TRAVERSAL, true 
 NO_DRAM_RAYS:
+    jmp r13, RELAX_12               # AI [218] (Alex): 3 switchctx after an empty DRAM queue poll before the next search pass
+                                    # (X15: CHECK_DRAM_QUEUE was 50.6M stack-4 reads per 1M cycles)
+                                    # AI [283] (Alex): 3 more CD_IDLE_SW-sized back-offs (9 switchctx) on an empty search pass (local
+                                    # and DRAM queues empty, or the DRAM poll skipped by the [258] window). Y31/Y16r snapshots 16-80M:
+                                    # ~30% of leaf contexts search, 82-90% of them on cores that also hold rays, taking their issue slots.
     beq r15, r15, CHECK_DONE, true  # AI [95]: original in-place emergency switch disabled (count +1 never undone, no drain or owner-list
                                     #   handoff). Emergency entries are taken by idle cores through the clone-reboot path (CLONE_POLL_REQUEST).
-    # uint32_t emergency_queue_high = self.emergency_queue_high;
-#AI[100]     lw r10, EMERGENCY_QUEUE_HIGH # r10 = emergency_queue_high
-#AI[100]     # set_address_bits(emergency_queue_high);
-#AI[100]     setmembits r10
-#AI[100]     # uint32_t emergency_queue_low = self.emergency_queue_low;
-#AI[100]     lw r9, EMERGENCY_QUEUE_LOW # r9 = emergency_queue_low
-#AI[100]     # uint32_t count = load_dram_word(emergency_queue_low + 8);
-#AI[100]     add r9, r9, 8           # r9 = &count field
-#AI[100]     lw_d r11, r9, 0       # r11 = count
-#AI[100]     add r9, r9, -8
-#AI[100]     # if (count <= 0)
-#AI[100]     # {
-#AI[100]     #     goto check_done;
-#AI[100]     # }
-#AI[100]     and r7, r7, 0
-#AI[100]     blte r11, r7, CHECK_DONE, true
-#AI[100]     # emergency_queue_low += 8;
-#AI[100]     add r9, r9, 8
-#AI[100]     # uint32_t old_cnt = atomic_add_dram(emergency_queue_low, 1);
-#AI[100]     atomadd_d r11, r9, 1       # r11 = old_cnt, increment count
-#AI[100]     # if (old_cnt <= 0)
-#AI[100]     # {
-#AI[100]     #     atomic_add_dram(emergency_queue_low, -1);
-#AI[100]     #     goto check_done;
-#AI[100]     # }
-#AI[100]     and r7, r7, 0
-#AI[100]     bgt r11, r7, EMERGANCY_QUEUE_CONTINUE, true
-#AI[100]     atomadd_d r11, r9, -1      # undo increment
-#AI[100]     beq r15, r15, CHECK_DONE, true
-#AI[100] EMERGANCY_QUEUE_CONTINUE:
-#AI[100]     # emergency_queue_low -= 8;
-#AI[100]     add r9, r9, -8
-#AI[100]     # uint32_t byte_index = atomic_add_dram(emergency_queue_low, 4);
-#AI[100]     atomadd_d r10, r9, 4 
-#AI[100]     # byte_index &= 0x000000FF;
-#AI[100]     and r10, r10, 0xFF
-#AI[100]     # emergency_queue_low += byte_index;
-#AI[100]     add r9, r9, r10
-#AI[100]     # emergency_queue_low += 12;
-#AI[100]     add r9, r9, 12
-#AI[100]     # ensure_emergency_slot_ready:
-#AI[100] ENSURE_EMERGENCY_SLOT_READY_TWO:
-#AI[100]     # uint16_t is_ready = load_dram_byte(emergency_queue_low + 2);
-#AI[100]     add r10, r9, 2           # r10 = emergency_queue_low + 2
-#AI[100]     lbu_d r10, r10, 0          # r10 = is_ready
-#AI[100]     # if (is_ready == 1)
-#AI[100]     # {
-#AI[100]     #     goto ensure_emergency_slot_ready_TWO;
-#AI[100]     # }
-#AI[100]     and r7, r7, 0
-#AI[100]     add r7, r7, 1
-#AI[100]     beq r10, r7, ENSURE_EMERGENCY_SLOT_READY_TWO, true
-#AI[100]     # uint32_t new_node_id = load_dram_half(emergency_queue_low);
-#AI[100]     lw_d r11, r9, 0           # r11 = new_node_id (uint32 loaded from slot)
-#AI[100]     # store_dram_byte(emergency_queue_low + 2, 0);
-#AI[100]     add r10, r9, 2           # r10 = emergency_queue_low + 2
-#AI[100]     and r7, r7, 0
-#AI[100]     sb_d r7, r10, 0          # mark slot as empty by writing 0 to is_ready
-#AI[100]     # goto switch_dram_queue;
-#AI[100]     #TODO
-#AI[100]     beq r15, r15, SWITCH_DRAM_QUEUE, true
 
     # yield();
-    yield r8
+CD_IDLE_SW:                              # AI [222] (Alex): idle back-off (only reached from CHECK_DONE; the line above is an unconditional jump)
+    jmp r13, RELAX                  # relax()
+    beq r15, r15, ray_done, true
+
+RELAX_12:                                # AI [333] (Claude): 12 switchctx (4 x relax()), link r13. Call: jmp r13, RELAX_12 (NO_DRAM_RAYS)
+    switchctx
+    switchctx
+    switchctx
+    switchctx
+    switchctx
+    switchctx
+    switchctx
+    switchctx
+    switchctx
+RELAX:                                   # AI [333] (Claude): relax() = 3 switchctx (back-off between far re-reads), link r13. Call: jmp r13, RELAX
+    switchctx
+    switchctx
+    switchctx
+    jmp r15, r13
+RELAX_R8:                                # AI [333] (Claude): relax() with link r8, for EMERG_POP_WAIT (r13 is live there)
+    switchctx
+    switchctx
+    switchctx
+    jmp r15, r8
+
 CHECK_DONE:
     # is_idle_leaf();
     jmp r2, CLONE_IDLE_HOOK              # AI [53]: was is_idle_leaf (threshold test inverted, ray counter never incremented)
@@ -1255,47 +744,106 @@ CHECK_DONE:
     atomadd r3, r2, 1
     and r3, r3, 63
     and r2, r2, 0
-    bne r3, r2, ray_done, true
-    lw r2, RAYS_COMPLETED_HIGH           # uint32_t finished_ray_high = self.ray_result_addr_high  -- differs: pseudocode uses ray_result_addr, asm uses RAYS_COMPLETED
-    setmembits r2                        # set_address_bits(finished_ray_high)
-    lw r2, RAYS_COMPLETED_LOW            # uint32_t finished_ray_low = self.ray_result_addr_low
-    lw_d r2, r2, 0                       # uint32_t rays_finished = load_dram_word(finished_ray_low)
-    lw r3, MAX_RAYS                      # uint32_t max_rays = 2560 * 1440 * 16 = 58,982,400 (AI [126]: comment was "* 4")
-    bne r2, r3, ray_done, true           # if (rays_finished != max_rays) goto ray_done
-    yield r8                             # yield()
+#AI[222] bne r3, r2, ray_done, true
+    bne r3, r2, CD_IDLE_SW, true         # AI [222] (Alex): idle pass without the done poll: 3 switchctx before the next pass
+    lw r2, RAYS_COMPLETED_HIGH           # AI [163]: frame done = RAYS_COMPLETED >= MAX_RAYS (a miss counts its whole skipped subtree)
+    setmembits r2
+    lw r2, RAYS_COMPLETED_LOW
+    lw_d r3, r2, 0                       # rays finished
+    lw r4, REBOOT_AT                     # AI [293] (Alex): end-of-frame reboot. Once fewer than 5K rays are left (RAYS_COMPLETED >=
+    bgt r4, r3, EPOCH_NO, true           #   REBOOT_AT = MAX_RAYS - 5000, compared with the value just loaded: no extra DRAM op) every
+    and r14, r14, 0                      #   core goes back to its first-boot node once, so every node has a core for the tail.
+#AI[295]lw r4, 65524                         #   SRAM 65524 (unused interrupt-vector slot of pipe 61, never written by the bootloader or
+    lw r4, 57332                         # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65524)
+    bne r4, r14, EPOCH_NO, true          #   the image) = 1 once this core has done it. SRAM 65528 (pipe 62) = home q, first boot.
+#AI[295]lw r5, 65528
+    lw r5, 57336                         # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65528)
+    and r6, r5, 0x7FFF                   # home q (bit 15 = my first boot was a branch node)
+    lw r4, ROOT_NODE_ID
+    beq r4, r6, EPOCH_DONE, false        # already on my home node
+    add r4, r14, CLONE_BUSY
+    atomadd r4, r4, 1
+    bne r4, r14, EPOCH_NO, false         # a switch is in progress: try again at a later poll
+    srl r5, r5, 15
+    bne r5, r14, EPOCH_TGT, false        # branch home: no flag (branch nodes keep an owner and are never swept)
+    lw r4, EMERGENCY_QUEUE_HIGH          # leaf home: take its flag as a sweep does (0 = not queued, in nobody's hand)
+    setmembits r4
+    lw r4, EMERG_FLAG_LOW
+    sll r5, r6, 2
+    add r4, r4, r5
+    atomadd_d r5, r4, 1
+    beq r5, r14, EPOCH_TGT, true
+    sw r14, CLONE_BUSY                   # someone already has my home node (queued or on the way): leave it to them
+    beq r15, r15, EPOCH_DONE, true
+EPOCH_TGT:
+    add r4, r14, 1
+    sll r4, r4, 29
+    or r4, r4, r6
+    sw r4, CLONE_TGT                     # swept-node target (bit 29 | q): context 0 drains, leaves my node and reboots there; a
+    getclk r4                            #   failed switch puts q on the emergency queue (CLONE_FAIL), as for a sweep
+    sw r4, CLONE_TGT_TIME
+    sw r14, CLONE_TAKEN
+EPOCH_DONE:
+    add r4, r14, 1
+#AI[295]sw r4, 65524
+    sw r4, 57332                         # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65524)
+EPOCH_NO:
+    lw r4, MAX_RAYS                      # 2560 * 1440 * 16 = 58,982,400
+    bgt r4, r3, ray_done, true           # if (max_rays > finished) goto ray_done  (was !=)
+    srl r2, r15, 4                       # AI [337] (Claude): only cores on stack 0, where RAY_RESULT, FRAME_BUF and PIXEL_DONE live,
+    srl r14, r2, 12                      #   run the final pass: their reads go over the 2,048 GB/s core link instead of queueing at stack
+    srl r2, r2, 5                        #   0's stack-network ejection port (Y43, 256 GB/s: 236M reads at 16 per cycle, ~15M cycles).
+    and r2, r2, 3                        #   Stack = (core >> 12) * 4 + ((core >> 5) & 3) ([152]), so stack 0 = both parts 0.
+    or r2, r2, r14                       #   Other cores park in INF_LOOP. Uses r2 and r14 only (r2 is rewritten below).
+    and r14, r14, 0
+    bne r2, r14, INF_LOOP, false
+    and r14, r14, 0                      # AI [163]: one context per core runs the getowner below. CLONE_BUSY is never given back, so no
+    add r2, r14, CLONE_BUSY              #   clone (the other getowner) can start on this core afterwards; a clone in progress makes
+    atomadd r2, r2, 1                    #   us wait for a later poll. Recruits see the slot taken and NACK.
+    bne r2, r14, ray_done, true
 
 # below is the final pass of the main loop, calculating the color of the final image
+# AI [163] (Alex): rewritten. All 16 contexts (was setctx 14, counted from the current context) take 64-pixel chunks from a global
+#   counter (PIXEL_NEXT = PIXEL_DONE + 4) until all 3,686,400 pixels are taken, so any core that never gets here is covered by the
+#   others. Composes all 4 bounce levels (was 3), clamps, writes one packed word per pixel with sw_d (was sb, an SRAM store, from an
+#   all-zero byte table), and adds 64 to PIXEL_DONE per chunk once its stores landed. The sim stops when PIXEL_DONE = 3,686,400.
     getowner                             # get_thread_ownership()
-    setctx 14                            # set_ctx(14)  -- differs: pseudocode uses 15
-    relinquish true                         # relinquish_ownership(1)
-    yield r8                             # yield()
-    lw r0, RAY_RESULT_HIGH           # uint32_t pixel_addr_high = self.ray_result_addr_high
-    setmembits r0                        # set_address_bits(pixel_addr_high)
-    lw r0, RAY_RESULT_LOW            # uint32_t pixel_addr_low = self.ray_result_addr_low
-    srl r1, r15, 4                       # uint32_t pix_index = self.core_id >> 4
-    and r2, r15, 0xF                     # uint32_t thread_index = self.core_id & 0xF
-    mul r1, r1, 15                       # pix_index *= 15
-    srl r1, r1, 8                        # pix_index >>= 8  -- r1 = pix_increment  -- differs: pseudocode adds 15 then shifts
-    add r0, r0, r1                       # pixel_addr_low += pix_increment
-    and r14, r14, 0                      # r14 = 0
-    and r1, r1, 0                        # r1 = 0 (reset pixel loop counter)
-
-LOOP_PIXEL:
-    add r2, r14, 2                       # uint32_t bounce = NUM_BOUNCES - 1  (NUM_BOUNCES=3, so bounce=2)
-    add r4, r14, RAY_ARRAY               # r4 = &RAY_ARRAY (scratch area for register pressure)
+    setctx 16                            # all contexts runnable
+    relinquish true                      # relinquish_ownership(1): every context continues below
+    and r14, r14, 0
+    add r4, r14, RAY_ARRAY               # r4 = &RAY_ARRAY (scratch area for register pressure; no rays are left)
     and r5, r15, 0xF                     # r5 = thread_index
     sll r5, r5, 6                        # r5 <<= 6 (64 bytes per thread scratch slot)
     add r4, r4, r5                       # r4 = thread-local scratch base
+FP_CHUNK:
+    lw r2, PIXEL_DONE_HIGH
+    setmembits r2
+    lw r2, PIXEL_DONE_LOW
+    add r2, r2, 4                        # PIXEL_NEXT
+    atomadd_d r1, r2, 64                 # r1 = first pixel of my chunk
+    lw r3, NUM_PIXELS
+    blte r3, r1, INF_LOOP, true          # every chunk taken: park
+    add r3, r1, 64
+    sw r3, r4, 40                        # chunk end
+LOOP_PIXEL:
+    lw r0, RAY_RESULT_HIGH               # uint32_t pixel_addr_high = self.ray_result_addr_high
+    setmembits r0
+    lw r0, RAY_RESULT_LOW
+    sll r2, r1, 8                        # 256 bytes of results per pixel
+    add r0, r0, r2                       # r0 = this pixel's 4 bounce records
+    add r2, r14, 3                       # uint32_t bounce = NUM_BOUNCES - 1  (AI [163]: 4 levels, bounce_count 0..3)
     sw r14, r4, 0                        # carried_r = 0.0f
     sw r14, r4, 4                        # carried_g = 0.0f
     sw r14, r4, 8                        # carried_b = 0.0f
 BOUNCE_LOOP:
+    lw r5, RAY_RESULT_HIGH               # AI [163]: RECIPROCAL leaves membits garbage
+    setmembits r5
     sll r5, r2, 6                        # uint32_t bounce_addr = bounce << 6 (64 bytes per bounce slot)
     add r5, r0, r5                       # bounce_addr += pixel_addr_low
     lw_d r6, r5, 0                       # float sr = load_dram_word(bounce_addr)
-    lw_d r7, r5, 4                       # float sg = load_dram_word(bounce_addr + 4)
-    lw_d r8, r5, 8                       # float sb = load_dram_word(bounce_addr + 8)
-    lw_d r9, r5, 12                      # float metallic = load_dram_word(bounce_addr + 12)
+    lw_d r7, r5, 4                       # float sg
+    lw_d r8, r5, 8                       # float sb
+    lw_d r9, r5, 12                      # float metallic (AI [163]: COMPLETE_RAY now stores it at +12, was +16 = light 1's red)
     sw r6, r4, 12                        # scratch->sr = sr
     sw r7, r4, 16                        # scratch->sg = sg
     sw r8, r4, 20                        # scratch->sb = sb
@@ -1303,25 +851,30 @@ BOUNCE_LOOP:
     sw r14, r4, 28                       # acc_r = 0.0f
     sw r14, r4, 32                       # acc_g = 0.0f
     sw r14, r4, 36                       # acc_b = 0.0f
-    add r5, r5, 16                       # shadow_addr = bounce_addr + 16 (skip sr/sg/sb/metallic)
+    add r5, r5, 16                       # shadow_addr = bounce_addr + 16 (light slots 1..3)
     and r6, r6, 0                        # uint32_t light = 0
 SHADOW_LOOP:
     lw_d r9, r5, 12                      # uint32_t len_sq = load_dram_word(shadow_addr + 12)
-    or r8, r8, 0xFFFF                # r8 = 0xFFFFFFFF (sentinel for blocked/no light)
-    beq r9, r8, SHADOW_SKIP, false             # if (len_sq == 0xFFFFFFFF) goto shadow_skip  -- differs: pseudocode has inverted condition
-    #TODO EVERY TIME I DO A JUMP I NEED TO RESET MEMBITS
-    jmp r10, RECIPROCAL                  # float atten = reciprocal(len_sq)  -- result in r9
+    beq r9, r14, SHADOW_SKIP, false      # AI [163]: 0 = no record (no hit at this level). Occluded = 1.0 with light rgb 0: adds 0.
+#AI[205]     jmp r10, RECIPROCAL                  # float atten = reciprocal(len_sq)  -- result in r9 (clobbers r11-r14 and membits)
+    add r8, r9, 0                        # AI [205] (Alex): match the CUDA reference (kShadow: k = intensity * ndotL, no distance falloff).
+    jmp r9, INV_SQRT                     #   The slot holds light_rgb * N.(L - P) = light_rgb * dist * cos, so atten = 1/sqrt(len_sq) = 1/dist
+    lw r9, LIGHT_INTENSITY               #   gives light_rgb * cos. Was 1/len_sq = cos/dist: ~0.0015, a black frame at this scene scale
+    fpmul.32 r9, r9, r8                  # atten = LIGHT_INTENSITY / sqrt(len_sq) (INV_SQRT restored membits; r10-r14 clobbered)
+    and r14, r14, 0
+    lw r7, RAY_RESULT_HIGH
+    setmembits r7
     lw_d r7, r5, 0                       # float lr = load_dram_word(shadow_addr)
-    lw_d r8, r5, 4                       # float lg = load_dram_word(shadow_addr + 4)
-    lw_d r10, r5, 8                      # float lb = load_dram_word(shadow_addr + 8)
-    fpmul.32 r7, r7, r9                   # lr *= atten
-    fpmul.32 r8, r8, r9                   # lg *= atten
-    fpmul.32 r10, r10, r9                 # lb *= atten
+    lw_d r8, r5, 4                       # float lg
+    lw_d r10, r5, 8                      # float lb
+    fpmul.32 r7, r7, r9                  # lr *= atten
+    fpmul.32 r8, r8, r9                  # lg *= atten
+    fpmul.32 r10, r10, r9                # lb *= atten
     lw r11, r4, 28                       # r11 = acc_r
     lw r12, r4, 32                       # r12 = acc_g
     lw r13, r4, 36                       # r13 = acc_b
-    fpadd.32 r11, r11, r7                 # acc_r += lr 
-    fpadd.32 r12, r12, r8                 # acc_g += lg
+    fpadd.32 r11, r11, r7                # acc_r += lr
+    fpadd.32 r12, r12, r8                # acc_g += lg
     fpadd.32 r13, r13, r10               # acc_b += lb
     sw r11, r4, 28                       # store acc_r
     sw r12, r4, 32                       # store acc_g
@@ -1340,84 +893,87 @@ SHADOW_SKIP:
     lw r11, r4, 20                       # r11 = sb
     lw r12, r4, 24                       # r12 = metallic
     lw r13, ONE                          # r13 = 1.0f
-    fpsub.32 r13, r13, r12                   # float inv_metallic = 1.0f - metallic
-    fpmul.32 r6, r6, r9                   # float diffuse_r = acc_r * sr
-    fpmul.32 r7, r7, r10                  # float diffuse_g = acc_g * sg
-    fpmul.32 r8, r8, r11                  # float diffuse_b = acc_b * sb
-    fpmul.32 r6, r6, r13                  # diffuse_r *= inv_metallic
-    fpmul.32 r7, r7, r13                  # diffuse_g *= inv_metallic
-    fpmul.32 r8, r8, r13                  # diffuse_b *= inv_metallic
+    fpsub.32 r13, r13, r12               # float inv_metallic = 1.0f - metallic
+    fpmul.32 r6, r6, r9                  # float diffuse_r = acc_r * sr
+    fpmul.32 r7, r7, r10                 # float diffuse_g = acc_g * sg
+    fpmul.32 r8, r8, r11                 # float diffuse_b = acc_b * sb
+    fpmul.32 r6, r6, r13                 # diffuse_r *= inv_metallic
+    fpmul.32 r7, r7, r13                 # diffuse_g *= inv_metallic
+    fpmul.32 r8, r8, r13                 # diffuse_b *= inv_metallic
     lw r13, r4, 0                        # r13 = carried_r
-    fpmul.32 r13, r13, r9                 # carried_r *= sr
-    fpmul.32 r13, r13, r12               # carried_r *= metallic
-    fpadd.32 r6, r6, r13                  # diffuse_r *= (carried_r * metallic)  -- differs: pseudocode does carried_r += diffuse_r at end
+    fpmul.32 r13, r13, r9                # carried_r *= sr
+#AI[205] fpmul.32 r13, r13, r12               # carried_r *= metallic   AI [205] (Alex): CUDA: throughput *= M every bounce; metallic only gates the direct term (1 - metallic)
+    fpadd.32 r6, r6, r13                 # new carried_r = diffuse_r + carried_r * sr * metallic
     sw r6, r4, 0                         # store new carried_r
     lw r13, r4, 4                        # r13 = carried_g
     fpmul.32 r13, r13, r10               # carried_g *= sg
-    fpmul.32 r13, r13, r12               # carried_g *= metallic
-    fpadd.32 r7, r7, r13                  # diffuse_g *= (carried_g * metallic)
+#AI[205] fpmul.32 r13, r13, r12               # carried_g *= metallic   AI [205] (Alex): CUDA: throughput *= M every bounce; metallic only gates the direct term (1 - metallic)
+    fpadd.32 r7, r7, r13                 # new carried_g
     sw r7, r4, 4                         # store new carried_g
     lw r13, r4, 8                        # r13 = carried_b
     fpmul.32 r13, r13, r11               # carried_b *= sb
-    fpmul.32 r13, r13, r12               # carried_b *= metallic
-    fpadd.32 r8, r8, r13                  # diffuse_b *= (carried_b * metallic)
+#AI[205] fpmul.32 r13, r13, r12               # carried_b *= metallic   AI [205] (Alex): CUDA: throughput *= M every bounce; metallic only gates the direct term (1 - metallic)
+    fpadd.32 r8, r8, r13                 # new carried_b
     sw r8, r4, 8                         # store new carried_b
     add r2, r2, -1                       # bounce -= 1
-    blte r14, r2, BOUNCE_LOOP, true      # if (bounce >= 0) goto bounce_loop  -- differs: pseudocode checks bounce == 0 to exit
-BOUNCE_DONE: //Label not used lol
+    blte r14, r2, BOUNCE_LOOP, true      # if (bounce >= 0) goto bounce_loop
+BOUNCE_DONE:
     lw r13, ONE                          # r13 = 1.0f
-    lw r10, r4, 0                        # r10 = carried_r
-    lw r11, r4, 4                        # r11 = carried_g
-    lw r12, r4, 8                        # r12 = carried_b
-    fpadd.32 r10, r10, r13               # carried_r += 1.0f
-    fpadd.32 r11, r11, r13               # carried_g += 1.0f
-    fpadd.32 r12, r12, r13               # carried_b += 1.0f
-    srl r10, r10, 14                     # carried_r >>= 14 (extract 9-bit mantissa index)
-    srl r11, r11, 14                     # carried_g >>= 14
-    srl r12, r12, 14                     # carried_b >>= 14
-    and r10, r10, 0x1FF                  # carried_r &= 0x1FF
-    and r11, r11, 0x1FF                  # carried_g &= 0x1FF
-    and r12, r12, 0x1FF                  # carried_b &= 0x1FF
-    lbu r10, r10, FLOAT_TO_BYTE_RGB_TABLE  # red_byte = *(self.table_mappings + carried_r)
-    lbu r11, r11, FLOAT_TO_BYTE_RGB_TABLE  # green_byte = *(self.table_mappings + carried_g)
-    lbu r12, r12, FLOAT_TO_BYTE_RGB_TABLE  # blue_byte = *(self.table_mappings + carried_b)
+    lw r9, FP_COLOR_MAX                  # AI [163]: just below 2.0. Byte = top 8 mantissa bits of clamp(c, 0, 1) + 1.0 (linear; the
+    lw r10, r4, 0                        #   FLOAT_TO_BYTE_RGB_TABLE it used was never filled, all 0, and values >= 1 wrapped)
+    lw r11, r4, 4
+    lw r12, r4, 8
+    fpminmax.32 r10, r10, r14, true      # max(c, 0)
+    fpminmax.32 r11, r11, r14, true
+    fpminmax.32 r12, r12, r14, true
+    fpadd.32 r10, r10, r13               # c += 1.0f
+    fpadd.32 r11, r11, r13
+    fpadd.32 r12, r12, r13
+    fpminmax.32 r10, r10, r9, false      # min(c, 1.99...)
+    fpminmax.32 r11, r11, r9, false
+    fpminmax.32 r12, r12, r9, false
+    srl r10, r10, 15                     # top 8 mantissa bits
+    srl r11, r11, 15
+    srl r12, r12, 15
+    and r10, r10, 0xFF                   # red byte
+    and r11, r11, 0xFF                   # green byte
+    and r12, r12, 0xFF                   # blue byte
+    sll r11, r11, 8
+    sll r12, r12, 16
+    or r10, r10, r11
+    or r10, r10, r12                     # 0x00BBGGRR
     lw r13, FRAME_BUF_HIGH               # uint32_t pixel_addr_high = self.frame_buffer_high
-    setmembits r13                       # set_address_bits(pixel_addr_high)
-    lw r13, FRAME_BUF_LOW                # uint32_t pixel_addr_low = self.frame_buffer_low
-    srl r14, r15, 4                      # r14 = core_id >> 4
-    mul r14, r14, 15                     # r14 *= 15
-    and r9, r14, 0xF                     # r9 = thread_index
-    add r14, r9, r14                     # r14 += thread_index
-    sll r14, r14, 2                      # r14 <<= 2 (4 bytes per pixel)
-    add r13, r13, r14                    # pixel_addr_low += pixel offset for this core/thread
-    mul r9, r1, 8192                     # r9 = pixel_loop_counter * 8192
-    mul r9, r9, 60                       # r9 *= 60  -- stride between pixel blocks
-    add r13, r13, r9                     # pixel_addr_low += r9
-    sb r10, r13, 0                       # store_dram_byte(red_byte, pixel_addr_low)
-    sb r11, r13, 1                       # store_dram_byte(green_byte, pixel_addr_low + 1)
-    sb r12, r13, 2                       # store_dram_byte(blue_byte, pixel_addr_low + 2)
-    add r1, r1, 1                        # pix_loop_counter += 1  (pix_increment++)
-    mul r13, r1, 8192                    # r13 = pix_loop_counter * 8192
-    mul r13, r13, 3840                   # r13 *= 3840  -- full row stride
-    add r0, r0, r13                      # pixel_addr_low += stride (advance to next pixel in result buffer)
-    and r14, r14, 0                      # r14 = 0
-    add r14, r14, 30                     # r14 = 30 (max pixels per core per pass)
-    lw r13, PIXEL_DONE_HIGH         # uint32_t finished_pixel_high = self.finished_pixel_high
-    setmembits r13                       # set_address_bits(finished_pixel_high)
-    lw r13, PIXEL_DONE_LOW          # uint32_t finished_pixel_low = self.finished_pixel_low
-    atomadd_d r13, r13, 1               # atomic_add_dram(finished_pixel_low, 1)
-    bgt r14, r1, LOOP_PIXEL, true        # if (pix_loop_counter < 30) goto loop_pixel
+    setmembits r13
+    lw r13, FRAME_BUF_LOW                # 200000 (stack 0; free up to the random table at 60,000,004)
+    sll r9, r1, 2                        # 4 bytes per pixel, row-major 2560 x 1440 (pixel = y * 2560 + x, as in COMPLETE_RAY)
+    add r13, r13, r9
+    sw_d r10, r13, 0                     # store_dram_word(frame_buf + pixel * 4, rgb)
+    add r1, r1, 1                        # next pixel
+    lw r3, r4, 40                        # chunk end
+    bgt r3, r1, LOOP_PIXEL, true
+    lw_d r3, r13, 0                      # read back the last store (RAW wait) so PIXEL_DONE counts only landed pixels
+    and r3, r3, 0
+    lw r13, PIXEL_DONE_HIGH              # uint32_t finished_pixel_high = self.finished_pixel_high
+    setmembits r13
+    lw r13, PIXEL_DONE_LOW
+    atomadd_d r3, r13, 64                # atomic_add_dram(finished_pixel_low, 64)
+    beq r15, r15, FP_CHUNK, true
 
 FLUSH_PARK:                              # AI [63]: park while LOCAL_QUEUE_FLUSHING is set, then go back to the main loop
     yield r8
+    lw r8, PARKED                        # AI [286] (Alex): parked: context 0 takes a target (busy entry from context 15) or polls the
+    and r7, r7, 0                        #   emergency queue; the hook returns at once in other contexts
+    beq r8, r7, FP_NOT_PARKED, true
+    jmp r2, CLONE_IDLE_HOOK
+FP_NOT_PARKED:                           # AI [286]
     lw r8, LOCAL_QUEUE_FLUSHING
     and r7, r7, 0
-    bne r8, r7, FLUSH_PARK, true
+#AI[285]bne r8, r7, FLUSH_PARK, true
+    bne r8, r7, FLUSH_PARK, false  # AI [285] (Alex): hint true -> false (taken 45.9% of 189662, Y36 6-18M)
     beq r15, r15, ray_done, true
 INF_LOOP:
     yield r8                            # yield()
     beq r15, r15, INF_LOOP, true         # goto inf_loop
-
 
 # ---------------------------------------------------------------------------------------------
 # AI [53] CORE CLONING (static-copy donation). See AI_AUTOMATED_CHANGES.txt [53] for the protocol.
@@ -1431,88 +987,63 @@ CLONE_IDLE_HOOK:
                                          #   hand back context 0's emergency claim (CLONE_EMERG) while context 0 was draining for it; the
                                          #   donation then reloaded REASSIGN = 0 and CLONE_EMERG = 0, so r5 = -1 = emergency q 0xFFFF,
                                          #   booted the all-zero template and froze in FIND_BRANCH_NODE (run 90: 1211 cores).
+    lw r3, CLONE_TGT                     # AI [162]: a recruit request (set by context 15) is waiting for me
+    beq r3, r14, CLONE_NO_TGT, true
+    add r4, r14, CLONE_TAKEN
+    atomadd r4, r4, 1                    # take it; context 15 times out untaken ones with the same counter
+#AI[285]bne r4, r14, CLONE_HOOK_RET2, true   # context 15 won: it NACKs and clears the slot
+    bne r4, r14, CLONE_HOOK_RET2, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 4547, Y36 6-18M)
+    beq r15, r15, CLONE_HAVE_TARGET, true
+CLONE_NO_TGT:
     lw r3, PREVIOUSLY_IDLE
-    bne r3, r14, CLONE_POLL_REQUEST, false   # already in the idle pool: look for a request
-    getclk r3                            # AI [84]: no idle registration during warm-up. Before rays reach the deep leaves every core
-    lw r4, CLONE_WARMUP                  #   looks idle, so hot leaf nodes donated almost all their cores to the root
-    blte r3, r4, CLONE_HOOK_RET, true    #   (run 50: node 4 down to 1 owner with a full queue, node 5 to 13 of 94).
+    bne r3, r14, CLONE_EMERG_POLL, false # AI [162]: registered idle: look at the emergency queue
+    getclk r3                            # AI [266] (Alex): a working leaf core also takes an emergency entry when its node can spare it:
+    lw r4, EMERG_POLL_NEXT               #   2+ owners and a DRAM backlog under 1 ray per owner. One look per EMERG_POLL_WINDOW (5K cycles),
+    bgt r4, r3, LSW_START, true          #   shared with the idle path; emergency queue count first (usually 0), then my node's header.
+    lw r6, EMERGENCY_QUEUE_HIGH          #   Y19 16M: 220 entries waiting with ~95 idle cores, while 5699/6338 still had 580/362 owners.
+    setmembits r6
+    lw r6, EMERGENCY_QUEUE_LOW
+    lw_d r7, r6, 8                       #   entries waiting
+    blte r7, r14, ES_NO, true
+    lw r6, RAY_QUEUE_HIGH
+    setmembits r6
+    lw r6, RAY_QUEUE_LOW
+    lw_d r7, r6, 24                      #   owners of my node
+    add r8, r14, 1
+#AI[285]blte r7, r8, ES_NO, true             #   sole owner: stay
+    blte r7, r8, ES_NO, false  # AI [285] (Alex): hint true -> false (taken 16.4% of 265343, Y36 6-18M)
+    lw_d r8, r6, 4
+    lw_d r9, r6, 0
+    sub r8, r8, r9                       #   backlog bytes (tail - head)
+    sll r9, r7, 6                        #   owners * 64 bytes = 1 ray per owner
+    bgt r9, r8, CLONE_EMERG_POLL, true   #   under 1 ray per owner: I can be spared (CLONE_EMERG_POLL claims as for an idle core)
+ES_NO:
+    lw r4, EMERG_POLL_WINDOW             #   not now: next look in one window
+    add r4, r3, r4
+    sw r4, EMERG_POLL_NEXT
+#AI[211]     beq r15, r15, CLONE_HOOK_RET, true   # AI [198] (Alex): idle registration now in NL_TICK on context 15 (code below kept)
+    beq r15, r15, LSW_START, true        # AI [211] (Alex): not registered idle: the leaf sweep (was CLONE_HOOK_RET)
+CLONE_EMERG_POLL:                        # AI [162]: a registered idle core takes ownerless nodes (at most one look per EMERG_POLL_WINDOW)
     getclk r3
-    lw r4, LAST_OBSERVED_CYCLE
-    sub r3, r3, r4                       # cycles since the last idle check
-    lw r5, IDLE_WINDOW
-    blte r3, r5, CLONE_HOOK_RET, true    # check at most once per IDLE_WINDOW
-    getclk r4
-    sw r4, LAST_OBSERVED_CYCLE
-    lw r4, CLONE_WARMUP_DONE             # AI [136b]: set once reached on this core: skip the DRAM read from then on
-    bne r4, r14, CLONE_WARMUP_PASSED, true   # AI [136c]: a flag in the not-downloaded area (0 at power-up; a clone reboot keeps it)
-    lw r3, RAYS_COMPLETED_HIGH           # AI [136]: warm-up counted in work, not cycles. With the memory model the boot takes ~750K
-    setmembits r3                        #   cycles, so the 400K-cycle CLONE_WARMUP ended before any ray existed and nearly every leaf
-    lw r3, RAYS_COMPLETED_LOW            #   registered idle; hot leaf nodes were donated away (run 103: node 4 89 -> 29 owners).
-    lw_d r3, r3, 0                       #   No idle registration until CLONE_WARMUP_RAYS rays have completed (checked once per IDLE_WINDOW).
-    lw r4, RAY_QUEUE_HIGH
-    setmembits r4                        # leave membits as the scan path below does
-    add r4, r14, 1000                    # AI [136c]: CLONE_WARMUP_RAYS as an immediate: data below the DO-NOT-INCLUDE line is never
-    bgt r4, r3, CLONE_HOOK_RET, true     #   downloaded, so the .data 1000 read as 0 and the gate never held (run 105)
+    lw r4, EMERG_POLL_NEXT
+    bgt r4, r3, CLONE_HOOK_RET2, true
+    lw r4, EMERG_POLL_WINDOW
+    add r4, r3, r4
+    sw r4, EMERG_POLL_NEXT
+    lw r6, EMERGENCY_QUEUE_HIGH
+    setmembits r6
+    lw r6, EMERGENCY_QUEUE_LOW
+    lw_d r7, r6, 8                       # entries waiting
+#AI[211]     blte r7, r14, CLONE_HOOK_RET2, true
+    blte r7, r14, LSW_START, true        # AI [211]: nothing on the emergency queue: the leaf sweep
+    add r4, r14, CLONE_BUSY
+    atomadd r4, r4, 1                    # the clone slot (shared with context 15's recruit handler)
+#AI[285]bne r4, r14, CLONE_HOOK_RET2, true   # taken: a recruit request holds it
+    bne r4, r14, CLONE_HOOK_RET2, false  # AI [285] (Alex): hint true -> false (taken 2.3% of 183278, Y36 6-18M)
     add r4, r14, 1
-    sw r4, CLONE_WARMUP_DONE             # AI [136b]: reached: never poll again
-CLONE_WARMUP_PASSED:
-    # AI [59]: idle = no context holds an active ray AND my DRAM queue is empty, at CLONE_IDLE_MAX_RAYS consecutive
-    #   checks (one per IDLE_WINDOW). Counting rays started (the [53] test) marked busy leaves idle: one leaf ray can
-    #   occupy a context for tens of thousands of cycles.
-    and r6, r6, 0
-    add r6, r6, RAY_ARRAY
-    add r8, r14, 16
-CLONE_IDLE_SCAN:
-    lbu r7, r6, 63
-    bne r7, r14, CLONE_NOT_IDLE, false   # a context holds a ray: busy
-    add r6, r6, 64
-    add r8, r8, -1
-    bne r8, r14, CLONE_IDLE_SCAN, true
-    lw r3, RAY_QUEUE_HIGH
-    setmembits r3
-    lw r3, RAY_QUEUE_LOW
-    lw_d r4, r3, 8                       # my DRAM queue count
-    bgt r4, r14, CLONE_NOT_IDLE, false   # work waiting: busy
-    lw r5, CLONE_IDLE_STREAK
-    add r5, r5, 1
-    sw r5, CLONE_IDLE_STREAK
-    lw r4, CLONE_IDLE_MAX_RAYS           # (now: consecutive idle checks required)
-    bgt r4, r5, CLONE_HOOK_RET, true     # not idle long enough yet
-                                         # AI [95]: sole-owner check removed: a leaf may go to zero owners (emergency queue refills it)
-    add r3, r14, 1
-    sw r3, PREVIOUSLY_IDLE               # register once
-    lw r3, IDLE_QUEUE_HIGH
-    setmembits r3
-    lw r4, IDLE_QUEUE_LOW                # idle pool: head(0) tail(4) count(8), slots {u16 core, u16 valid} from +20
-    add r5, r4, 4
-    atomadd_d r6, r5, 4                  # old tail
-    and r6, r6, 0x7FFF
-    add r6, r6, r4
-    add r6, r6, 20                       # my slot
-CLONE_ENQ_WAIT:
-    lhu_d r7, r6, 2
-    bne r7, r14, CLONE_ENQ_WAIT, false   # wait until the slot is free
-    srl r7, r15, 4
-    sh_d r7, r6, 0                       # slot.core = me
-    add r7, r14, 1
-    sh_d r7, r6, 2                       # slot.valid = 1
-    add r5, r4, 8
-    atomadd_d r7, r5, 1                  # count++ (published after the slot is written)
-    beq r15, r15, CLONE_HOOK_RET, true
-CLONE_POLL_REQUEST:
-    lw r3, IDLE_QUEUE_HIGH
-    setmembits r3
-    lw r4, CLONE_REQ_TABLE_LOW
-    srl r5, r15, 4
-    sll r5, r5, 2
-    add r4, r4, r5                       # &REASSIGN[me]
-    lw_d r5, r4, 0
-    bne r5, r14, CLONE_HAVE_TARGET, false
-    lw r5, CLONE_EMERG                   # AI [95]: emergency node claimed earlier (drain gave up): retry it
-    bne r5, r14, CLONE_HAVE_TARGET, false
-    jmp r13, EMERG_CLAIM_TRY             # r5 = (0x80000000 | q) + 1, or 0
-    beq r5, r14, CLONE_HOOK_RET, true    # no request and no ownerless node
-    sw r5, CLONE_EMERG
+    sll r4, r4, 28                       # target: the emergency queue. Nothing is popped until the switch is certain.
+    sw r4, CLONE_TGT
+    sw r4, CLONE_TAKEN                   # mine (context 15 never times it out)
 CLONE_HAVE_TARGET:
     and r9, r9, 0                        # r9 = 0: core not stopped yet
     jmp r13, CLONE_SAFE_CHECK            # quick check before draining
@@ -1524,32 +1055,14 @@ CLONE_DRAIN_WAIT:
     and r14, r14, 0
     getclk r4                            # AI [145] (Alex): drain timeout back (removed in [98] on "the drain always finishes"). It does not
     sub r4, r4, r3                       #   when a context holds a ray it cannot push (target DRAM queue full: ENSURE_SPACE_IN_QUEUE forever):
-    lw r6, IDLE_WINDOW                   #   run 111 ended with ~24% of leaf contexts parked in FLUSH_PARK on frozen donors. After IDLE_WINDOW
+    lw r6, NACK_TIMEOUT                  #   run 111 ended with ~24% of leaf contexts parked in FLUSH_PARK on frozen donors. After IDLE_WINDOW  AI [193] (Alex): NACK_TIMEOUT (30K), was IDLE_WINDOW (50K)
     blte r6, r4, CLONE_DRAIN_GIVEUP, false #   (50K) cycles: clear LOCAL_QUEUE_FLUSHING and resume (the request is kept for a later try).
     jmp r13, CLONE_QUIET_CHECK           # r6 = 0 once no context holds a ray and the local queue is empty
-    bne r6, r14, CLONE_DRAIN_WAIT, true
+#AI[285]bne r6, r14, CLONE_DRAIN_WAIT, true
+    bne r6, r14, CLONE_DRAIN_WAIT, false  # AI [285] (Alex): hint true -> false (taken 2.9% of 46613, Y36 6-18M)
     getowner                             # quick now: the other contexts sit in yield loops
     add r9, r14, 1                       # r9 = 1: we own the core
     jmp r13, CLONE_SAFE_CHECK            # recheck with the core stopped
-    lw r3, IDLE_QUEUE_HIGH
-    setmembits r3
-    lw r4, CLONE_REQ_TABLE_LOW           # AI [63]: recompute &REASSIGN[me] (r4 was clobbered by the yields)
-    srl r6, r15, 4
-    sll r6, r6, 2
-    add r4, r4, r6
-    lw_d r5, r4, 0                       # AI fix [89]: reload the request (requester + 1). r5 does not survive the drain-loop yields on
-                                         #   the leaf: EAT_RAY_INTERRUPT saves the flit in r5, so the donor copied the boot entry of a garbage
-                                         #   core id and rebooted with a garbage node index (the clones stuck forever in FIND_BRANCH_NODE).
-    sw_d r14, r4, 0                      # consume the request
-    lw r6, CLONE_EMERG                   # AI [95]: an emergency target takes priority over a pool request
-    beq r6, r14, CLONE_REQ_TARGET, true
-    add r5, r6, 0
-CLONE_REQ_TARGET:
-    bne r5, r14, CLONE_REQ_HAVE, true    # AI fix [121]: no target left (r9 = 1: we own the core): abort instead of booting garbage,
-    sw r14, PREVIOUSLY_IDLE              #   and leave the idle pool flag clear so the core can register again (its pool slot was taken)
-    beq r15, r15, CLONE_BUSY_ABORT, true
-CLONE_REQ_HAVE:
-    add r5, r5, -1                       # r5 = requester core id, or 0x80000000 | q
     lw r3, RAY_QUEUE_HIGH                # leave my old node's owner list (same writer lock as initialize_core)
     setmembits r3
     lw r3, RAY_QUEUE_LOW
@@ -1557,14 +1070,22 @@ CLONE_REQ_HAVE:
     atomadd_d r6, r4, 1                  # my ticket
 CLONE_TICKET_WAIT:
     lw_d r7, r3, 16
-    bne r7, r6, CLONE_TICKET_WAIT, true
+#AI[218]     bne r7, r6, CLONE_TICKET_WAIT, true
+#AI[285]beq r7, r6, CLONE_TICKET_WAIT_GOT, true   # AI [218] (Alex): 3 switchctx between ticket reads (was a bare lw_d/bne spin: X15 24M stack-4 reads per 1M cyc)
+    beq r7, r6, CLONE_TICKET_WAIT_GOT, false  # AI [285] (Alex): hint true -> false (taken 2.0% of 2317942, Y36 6-18M)
+    jmp r13, RELAX                  # relax()
+    beq r15, r15, CLONE_TICKET_WAIT, true
+CLONE_TICKET_WAIT_GOT:
     add r4, r3, 20
     add r7, r14, -8192
     atomadd_d r8, r4, r7                 # writer: lock -= 8192
 CLONE_WRITER_WAIT:
     lw_d r8, r4, 0
-    bne r8, r7, CLONE_WRITER_WAIT, true  # wait for readers to drain
+#AI[285]bne r8, r7, CLONE_WRITER_WAIT, true  # wait for readers to drain
+    bne r8, r7, CLONE_WRITER_WAIT, false  # AI [285] (Alex): hint true -> false (taken 0.1% of 45276, Y36 6-18M)
     lw_d r9, r3, 24                      # owner_count
+    lw r12, PARKED                       # AI [286] (Alex): a parked core already left this node: no owner checks
+    bne r12, r14, CLONE_NOT_LAST, false
     lw r12, CLONE_MIN_OWNERS             # AI fix [72]: never leave a node with fewer owners than this (checked under the writer lock;
     blte r9, r12, CLONE_LAST_OWNER, false #   the registration-time check races when many owners of one node donate at once)
     add r12, r14, 1                      # AI [95]: the last owner leaves only with an empty DRAM queue. Checked under the writer lock;
@@ -1572,60 +1093,101 @@ CLONE_WRITER_WAIT:
     lw_d r12, r3, 8
     bne r12, r14, CLONE_LAST_OWNER, false
 CLONE_NOT_LAST:
+    lw r12, CLONE_TGT                    # AI [162]: emergency target: pop only now (writer lock held, every check passed)
+    srl r12, r12, 28
+    add r13, r14, 1
+#AI[285]bne r12, r13, CLONE_TGT_READY, true
+    bne r12, r13, CLONE_TGT_READY, false  # AI [285] (Alex): hint true -> false (taken 5.6% of 45151, Y36 6-18M)
+    jmp r13, EMERG_POP                   # r5 = q + 1, or 0 (uses r5-r8 and membits)
+    lw r12, RAY_QUEUE_HIGH
+    setmembits r12
+#AI[285]beq r5, r14, CLONE_POP_EMPTY, false  # another core took the last entry: release and resume
+    beq r5, r14, CLONE_POP_EMPTY, true  # AI [285] (Alex): hint false -> true (taken 95.1% of 42615, Y36 6-18M)
+    add r5, r5, -1
+    add r12, r14, 1
+    sll r12, r12, 29
+    or r12, r12, r5
+    sw r12, CLONE_TGT                    # emergency node q in hand
+CLONE_TGT_READY:
     add r10, r3, 28                      # core_slots
-    srl r11, r15, 4
-                                         # AI [125] (Alex): O(1) leave fast path enabled (was commented out in [100]):
-#Alex's O(1) fast path: the core_slots list must stay packed for random owner picks, so a leave swaps the last
-#   entry into the leaver's slot and the moved core's position changes. Each core caches where it THINKS it is (CLONE_MY_SLOT,
-#   written at registration) and checks that one slot with a single DRAM read; on a miss (stale after someone else's swap, or never
-#   set for cores placed at startup) it falls back to the linear search below. CLONE_FOUND_SLOT expects r13 = &core_slots[i].
-     lw r12, CLONE_MY_SLOT                # cached index (0xFFFF = unknown)
-     blte r9, r12, CLONE_O1_MISS, true    # index >= owner_count: cannot be valid
-     sll r13, r12, 1
-     add r13, r13, r10
-     lhu_d r8, r13, 0
-     beq r8, r11, CLONE_FOUND_SLOT, true  # hit: O(1)
-CLONE_O1_MISS:
-    and r12, r12, 0
-CLONE_FIND_SLOT:
-    beq r12, r9, CLONE_SLOT_DONE, false
+    srl r11, r15, 4                      # me
+    lw r12, SLOT_IDX_HIGH                # AI [267] (Alex): my index is SLOT_IDX[me] (DRAM, stack 4), kept exact by every join, by main.rs
+    setmembits r12                       #   for the startup owners, and by every swap below (written before the lock is released).
+    lw r12, SLOT_IDX_LOW                 #   No search: the old CLONE_MY_SLOT cache went stale on every swap and was never set for
+    sll r13, r11, 2                      #   startup owners, so most leaves scanned core_slots under the exclusive lock (Y21 6M:
+    add r12, r12, r13                    #   1,469 cores queued on the 6338/5699 tickets).
+    lw_d r12, r12, 0                     #   i
+    lw r13, RAY_QUEUE_HIGH
+    setmembits r13
+    blte r9, r12, CLONE_SLOT_DONE, false #   i >= owner_count: I am not in the list (as the old search's not-found)
     sll r13, r12, 1
-    add r13, r13, r10
+    add r13, r13, r10                    #   &core_slots[i]
     lhu_d r8, r13, 0
-    beq r8, r11, CLONE_FOUND_SLOT, false
-    add r12, r12, 1
-    beq r15, r15, CLONE_FIND_SLOT, true
+    bne r8, r11, CLONE_SLOT_DONE, false  #   not me: not in the list
 CLONE_FOUND_SLOT:
     add r12, r9, -1
     sll r12, r12, 1
     add r12, r12, r10                    # last slot
-    lhu_d r8, r12, 0
-    sh_d r8, r13, 0                      # slots[i] = last
-    sh_d r14, r12, 0
+    lhu_d r7, r12, 0                     # r7 = cores[count-1]
+    sh_d r7, r13, 0                      # slots[i] = last
+    sub r6, r13, r10
+    srl r6, r6, 1                        # i
+    lw r12, SLOT_IDX_HIGH                # AI [267] (Alex): SLOT_IDX[moved core] = i, before the writer lock is released
+    setmembits r12
+    lw r12, SLOT_IDX_LOW
+    sll r8, r7, 2
+    add r12, r12, r8
+    sw_d r6, r12, 0
+    lw r12, RAY_QUEUE_HIGH
+    setmembits r12
     add r12, r3, 24
     atomadd_d r8, r12, -1                # owner_count--
-    beq r15, r15, CLONE_SLOT_DONE, true
-CLONE_LAST_OWNER:                        # AI fix [72]: abort the donation: release the lock, resume, and allow re-registering later
     add r12, r3, 20
     atomadd_d r8, r12, 8192              # release the writer lock
     add r12, r3, 16
     atomadd_d r8, r12, 1                 # now_serving++
+    beq r15, r15, CLONE_SLOT_RELEASED, true   # AI [267]: no SLOT_UPD flit any more (the [184] mailbox 36/37 update)
+CLONE_LAST_OWNER:                        # AI fix [72]: abort the donation: release the lock, resume, and allow re-registering later
     and r14, r14, 0
-    sw r14, PREVIOUSLY_IDLE
-    sw r14, LOCAL_QUEUE_FLUSHING
-    setctx 16                            # undo the getowner
-    relinquish false
-    beq r15, r15, CLONE_HOOK_RET, true
+    sw r14, PREVIOUSLY_IDLE              # (AI [162]: its idle-tree entry goes stale; a recruit probe gets a NACK)
+CLONE_POP_EMPTY:
+    add r12, r3, 20
+    atomadd_d r8, r12, 8192              # release the writer lock
+    add r12, r3, 16
+    atomadd_d r8, r12, 1                 # now_serving++
+    add r9, r14, 1                       # we own the core
+    beq r15, r15, CLONE_FAIL, true
 CLONE_SLOT_DONE:
     add r12, r3, 20
     atomadd_d r8, r12, 8192              # release the writer lock
     add r12, r3, 16
     atomadd_d r8, r12, 1                 # now_serving++
-    lw r3, EMERGENCY_QUEUE_HIGH          # stack 0: boot table (20000 + core*8) and the emergency template table
+CLONE_SLOT_RELEASED:                     # AI [184]
+    lw r5, CLONE_TGT                     # AI [162]
+    add r6, r14, 1                       # AI [286] (Alex): park target: park instead of rebooting
+    sll r6, r6, 26
+    beq r5, r6, RESERVE_PARK, false
+    srl r6, r5, 30
+#AI[285]beq r6, r14, CLONE_EMERG_BOOT, true
+    beq r6, r14, CLONE_EMERG_BOOT, false  # AI [285] (Alex): hint true -> false (taken 45.3% of 4642, Y36 6-18M)
+    and r6, r5, 0xF                      # recruit: ACK the requester (16 + its context), then copy its boot entry
+    add r6, r6, 16
+    srl r7, r5, 27                       # AI [244]: bit 27 = busy-tree pick: nobody waits for an ACK
+    and r7, r7, 1
+    srl r5, r5, 4
+    and r5, r5, 0x1FFF                   # requester core id
+    bne r7, r14, CSR_NOACK, true
+    sll r7, r5, 6
+    or r7, r7, r6
+    lw r6, RECRUIT_ACK
+    sendflit r6, r7
+CSR_NOACK:
+    lw r3, EMERGENCY_QUEUE_HIGH          # stack 0: boot table (20000 + core*8), CLONE_SRC, emergency templates
     setmembits r3
-    sw r14, CLONE_EMERG
-    srl r6, r5, 31
-    beq r6, r14, CLONE_COPY_CORE, true
+    beq r15, r15, CLONE_COPY_CORE, true
+CLONE_EMERG_BOOT:
+    lw r3, EMERGENCY_QUEUE_HIGH
+    setmembits r3
     and r5, r5, 0xFFFF                   # AI [95]: emergency target: copy the node's boot template (main.rs, + q*8)
     sll r5, r5, 3
     lw r6, EMERG_TEMPLATE_LOW
@@ -1651,6 +1213,12 @@ CLONE_COPY_LOAD:
     add r8, r8, 20000
     sw_d r6, r8, 0
     sw_d r7, r8, 4                       # I am now a copy of the requester's node
+#AI[287]srl r9, r7, 31                       # AI [198b] (Alex): the node I copy is a branch node: count myself in the chip-wide branch count NOW,
+#AI[287]beq r9, r14, CLONE_CNT_SKIP, true    #   before the reboot (was +1 at boot). A recruit's ACK has just gone out and the requester gives its
+#AI[287]lw r9, BR_CNT_LOW                    #   reservation back on it, so counting here closes the gap that let X7 pass the cap (membits = stack 0)
+#AI[287]atomadd_d r9, r9, 1
+                                         # AI [287]: no branch count (see CLONE_SLOT_RELEASED)
+CLONE_CNT_SKIP:
     intdis 32
     intdis 33
     intdis 34
@@ -1665,49 +1233,171 @@ CLONE_SAFE_CHECK:                        # link r13. Returns only if no ray is h
     add r8, r14, 16
 CLONE_SLOT_LOOP:
     lbu r7, r6, 63
-    bne r7, r14, CLONE_BUSY_ABORT, false # some context holds an active ray
+    bne r7, r14, CLONE_FAIL, false       # some context holds an active ray (AI [162]: all aborts go through CLONE_FAIL)
     add r6, r6, 64
     add r8, r8, -1
     bne r8, r14, CLONE_SLOT_LOOP, true
     lw r7, RAY_QUEUE_CNT                 # leaf local SRAM ray queue count
-    bne r7, r14, CLONE_BUSY_ABORT_RET, false
+    bne r7, r14, CLONE_FAIL, false
+    lw r7, REQ_ACTIVE                    # AI [162]: a context waits for a recruit reply: never switch under it
+    bne r7, r14, CLONE_FAIL, false
     jmp r15, r13
-EMERG_CLAIM_TRY:                         # AI [95]: link r13. r5 = (0x80000000 | q) + 1 for a claimed emergency entry, else 0. Uses r5-r8.
+EMERG_POP:                               # AI [162] (was EMERG_CLAIM_TRY): link r13. r5 = q + 1 for a popped entry, else 0. Uses r5-r8.
     and r5, r5, 0
     lw r6, EMERGENCY_QUEUE_HIGH
     setmembits r6
     lw r6, EMERGENCY_QUEUE_LOW
     lw_d r7, r6, 8                       # peek count
-    blte r7, r14, EMERG_TRY_RET, true
+    blte r7, r14, EMERG_POP_RET, true
     add r8, r6, 8
     atomadd_d r7, r8, -1                 # old count
-    bgt r7, r14, EMERG_TRY_TAKE, true
+    bgt r7, r14, EMERG_POP_TAKE, true
     atomadd_d r7, r8, 1                  # lost the race: undo
-    beq r15, r15, EMERG_TRY_RET, true
-EMERG_TRY_TAKE:
-    atomadd_d r7, r6, 4                  # old head
-    and r7, r7, 0xFF
+    beq r15, r15, EMERG_POP_RET, true
+EMERG_POP_TAKE:
+    atomadd_d r7, r6, 4                  # t = old head
+    srl r5, r7, 2                        # AI [179]: r5 = expected seq = t / 4 + 1 mod 2^16 (r5 becomes q + 1 below)
+    add r5, r5, 1
+    sll r5, r5, 16
+    srl r5, r5, 16
+    and r7, r7, 0x7FFF                   # 8192 slots x 4 bytes
     add r7, r7, r6
     add r7, r7, 12                       # slot
-EMERG_TRY_WAIT:
-    lbu_d r8, r7, 2
-    beq r8, r14, EMERG_TRY_WAIT, false   # producer still writing the slot
+EMERG_POP_WAIT:
+    lhu_d r8, r7, 2                      # seq
+    beq r8, r5, EMERG_POP_READY, true    # published
+    jmp r8, RELAX_R8                # AI [179]: relax() = 3 switchctx
+    beq r15, r15, EMERG_POP_WAIT, true
+EMERG_POP_READY:
+    add r8, r5, 8191                     # AI [179] (Alex): free the entry for the next lap: seq = s + 1 + 8191 = s + 8192
     lhu_d r5, r7, 0                      # q
-    sb_d r14, r7, 2                      # free the slot
-    add r6, r14, 1
-    sll r6, r6, 31
-    or r5, r5, r6
+    sh_d r8, r7, 2                       # 16-bit store of seq (after q is read)
     add r5, r5, 1
-EMERG_TRY_RET:
+EMERG_POP_RET:
     jmp r15, r13
-CLONE_NOT_IDLE:
-    sw r14, CLONE_IDLE_STREAK            # AI [59]: busy at this check: restart the streak
-    beq r15, r15, CLONE_HOOK_RET, true
-CLONE_BUSY_ABORT_RET:
-CLONE_DRAIN_GIVEUP:                      # AI [63]: could not drain in time: resume, keep the request for a later try
-    and r14, r14, 0
-    sw r14, LOCAL_QUEUE_FLUSHING
-    beq r15, r15, CLONE_HOOK_RET, true
+                                         # AI [232]: CLONE_NOT_IDLE removed (only the dead block above jumped here)
+#AI[232] CLONE_NOT_IDLE:
+#AI[232] sw r14, CLONE_IDLE_STREAK            # AI [59]: busy at this check: restart the streak
+#AI[232] beq r15, r15, CLONE_HOOK_RET, true
+RESERVE_PARK:                            # AI [286] (Alex): park. My node is left (owner list, and the branch count in the branch image);
+    add r6, r14, 1                       #   LOCAL_QUEUE_FLUSHING stays 1, so the intake handler rejects late rays and every context waits
+    sw r6, PARKED                        #   in FLUSH_PARK. Counted idle (PREVIOUSLY_IDLE, IDLE_CNT). Context 15 looks for busy entries
+    sw r6, PREVIOUSLY_IDLE               #   (NL_PK_START) each window and context 0 polls the emergency queue from FLUSH_PARK; either
+    sw r14, CLONE_TGT                    #   target then goes through the normal drain (nothing to drain) and reboot. PARKED is downloaded
+    sw r14, CLONE_TAKEN                  #   data, so the reboot clears it.
+    sw r14, CLONE_BUSY
+    sw r14, NL_WANT_REQ
+    lw r6, RAY_QUEUE_HIGH
+    setmembits r6
+    setctx 16                            # undo the getowner (as CLONE_FAIL)
+    relinquish false
+    beq r15, r15, FLUSH_PARK, true
+CLONE_DRAIN_GIVEUP:                      # AI [63]: could not drain in time: resume
+    and r9, r9, 0                        # AI [162]: before getowner
+CLONE_FAIL:                              # AI [162]: every abort. r9 = 1 if this context owns the core. A recruit gets its NACK;
+    and r14, r14, 0                      #   an emergency target was never popped, so nothing is lost.
+    lw r6, PARKED                        # AI [286] (Alex): a parked core keeps LOCAL_QUEUE_FLUSHING (its contexts stay parked)
+    bne r6, r14, CF_KEEP_FLUSH, false
+    sw r14, LOCAL_QUEUE_FLUSHING         # AI [63]: end the drain
+CF_KEEP_FLUSH:                           # AI [286]
+    beq r9, r14, CLONE_FAIL_RES, true
+    setctx 16                            # undo the getowner: make every context runnable again
+    relinquish false
+CLONE_FAIL_RES:
+    lw r7, CLONE_TGT
+    srl r6, r7, 30
+    beq r6, r14, CLONE_FAIL_CLR, true
+    jmp r13, RECRUIT_NACK_SEND
+CLONE_FAIL_CLR:
+    lw r7, CLONE_TGT                     # AI [211] (Alex): a failed switch to an ownerless node in hand (bit 29 | q) frees its flag so
+    srl r6, r7, 29                       #   a sweep finds it again (it was lost before: flag left set, never on the emergency queue)
+    add r8, r14, 1
+    bne r6, r8, LCF_CLR, true
+    setmembits r14
+    lw r9, EMERG_FLAG_LOW
+    sll r10, r7, 16
+    srl r10, r10, 14                     # q * 4
+    add r9, r9, r10
+    sw_d r14, r9, 0
+LCF_CLR:
+    sw r14, CLONE_TGT
+    sw r14, CLONE_TAKEN
+    sw r14, CLONE_BUSY
+    lw r6, PARKED                        # AI [286] (Alex): a parked core whose switch failed stays parked (and counted idle)
+    beq r6, r14, CLONE_HOOK_RET2, true
+    add r6, r14, 1
+    sw r6, PREVIOUSLY_IDLE
+    beq r15, r15, CLONE_HOOK_RET2, true
+LSW_START:                               # AI [211] (Alex): leaf sweep. A leaf core whose node queue has stayed empty (and holds no ray)
+    getclk r3                            #   for LSW_MIN looks (one per LSW_WINDOW) scans 16 nodes of the node table for an ownerless
+    lw r4, LSW_NEXT                      #   node with >= 1 ray, claims its flag and switches to it (bit 29 | q target, as the branch
+    bgt r4, r3, CLONE_HOOK_RET2, true    #   sweep). Its own queue is already quiet, so the drain passes at once. X10 37.2M: 90.7K rays
+    lw r4, LSW_WINDOW                    #   in 3,223 ownerless leaf queues (82K in queues < 128 rays, never on the emergency queue)
+    add r4, r3, r4                       #   while 1,669 of 1,933 leaf cores sat on empty queues; the branch sweep had stopped at 32M.
+    sw r4, LSW_NEXT
+    lw r4, TILE_QUEUE_HIGH               # AI [211b] (Alex): end of frame only: no sweep while the tile queue still holds tiles
+    setmembits r4                        #   (X13a swept from boot: ~60K scans by 1M cycles while rays had not reached the leaves yet)
+    lw r4, TILE_QUEUE_LOW
+    lw_d r5, r4, 8                       # tiles waiting (same test as the branch sweep's TILE_EMPTY_SWEEP)
+    bgt r5, r14, LSW_RESET, true         # the streak only counts looks after the tiles ran out
+    jmp r13, CLONE_QUIET_CHECK           # r6 = 0: no ray held, local queue empty, no recruit pending (uses r6-r8)
+    bne r6, r14, LSW_RESET, true
+    lw r6, RAY_QUEUE_HIGH
+    setmembits r6
+    lw r6, RAY_QUEUE_LOW
+    lw_d r7, r6, 8                       # my node's DRAM queue
+    bgt r7, r14, LSW_RESET, true
+    lw r7, LSW_STREAK
+    add r7, r7, 1
+    sw r7, LSW_STREAK
+    lw r8, LSW_MIN
+    bgt r8, r7, CLONE_HOOK_RET2, true    # not empty for long enough yet
+    add r4, r14, CLONE_BUSY
+    atomadd r4, r4, 1                    # the clone slot
+    bne r4, r14, CLONE_HOOK_RET2, true
+    setmembits r14                       # stack 0: cursor, node table, flags
+    lw r4, LSW_CURSOR_LOW
+    add r5, r14, 16
+    atomadd_d r5, r4, r5                 # first node of my batch (the cursor the branch sweep uses)
+    lw_d r6, r4, 4                       # node count (main.rs)
+    blte r6, r14, LSW_NONE, true
+    add r7, r14, 16
+LSW_LOOP:
+    mod r8, r5, r6                       # node q
+    lw r9, LSW_NODE_TABLE_LOW
+    sll r10, r8, 3
+    add r9, r9, r10
+    lw_d r11, r9, 0                      # its queue (high, low)
+    lw_d r12, r9, 4
+    setmembits r11
+    lw_d r13, r12, 24                    # owners (branch nodes keep >= 1, so 0 = an ownerless leaf)
+    bne r13, r14, LSW_NEXT_N, true
+    lw_d r13, r12, 8                     # rays waiting
+    blte r13, r14, LSW_NEXT_N, true
+    setmembits r14
+    lw r9, EMERG_FLAG_LOW
+    sll r10, r8, 2
+    add r9, r9, r10
+    atomadd_d r13, r9, 1                 # its flag: mine only if it was 0 (not on the emergency queue, not in anyone's hand)
+    bne r13, r14, LSW_NEXT_N, true
+    sw r14, LSW_STREAK
+    add r9, r14, 1
+    sll r9, r9, 29
+    or r9, r9, r8
+    sw r9, CLONE_TGT                     # ownerless node q in hand
+    sw r9, CLONE_TAKEN                   # mine (context 15 never times bit 28/29 targets out)
+    beq r15, r15, CLONE_HAVE_TARGET, true
+LSW_NEXT_N:
+    setmembits r14
+    add r5, r5, 1
+    add r7, r7, -1
+    bne r7, r14, LSW_LOOP, true
+LSW_NONE:
+    sw r14, CLONE_BUSY
+    beq r15, r15, CLONE_HOOK_RET2, true
+LSW_RESET:
+    sw r14, LSW_STREAK
+    beq r15, r15, CLONE_HOOK_RET2, true
 CLONE_QUIET_CHECK:                       # AI [63]: link r13. r6 = 0 if no context holds a ray and the local queue is empty, else 1
     and r6, r6, 0
     add r6, r6, RAY_ARRAY
@@ -1720,145 +1410,411 @@ CLONE_QUIET_LOOP:
     bne r8, r14, CLONE_QUIET_LOOP, true
     lw r7, RAY_QUEUE_CNT
     bne r7, r14, CLONE_QUIET_BUSY, false
+    lw r7, REQ_ACTIVE                    # AI [162]
+    bne r7, r14, CLONE_QUIET_BUSY, false
     and r6, r6, 0
     jmp r15, r13
 CLONE_QUIET_BUSY:
     add r6, r14, 1
     jmp r15, r13
-CLONE_BUSY_ABORT:
-    beq r9, r14, CLONE_HOOK_RET, true    # not stopped yet: just return
-    sw r14, LOCAL_QUEUE_FLUSHING         # AI [63]: end the drain
-    setctx 16                            # undo the getowner: make every context runnable again
-    relinquish false
-CLONE_HOOK_RET:
-    and r14, r14, 0
-    lw r5, CLONE_EMERG                   # AI fix [97]: a donation that did not happen gives its emergency target back. Run 67: claimants that
-    beq r5, r14, CLONE_HOOK_RET2, true   #   could not drain (busy again) kept the claim forever; ~250 nodes stayed flagged, never re-queued,
-    sw r14, CLONE_EMERG                  #   and their rays sat in ownerless queues (throughput collapsed after ~1.65M).
-    lw r6, EMERGENCY_QUEUE_HIGH
-    setmembits r6
-    lw r6, EMERGENCY_QUEUE_LOW
-    add r7, r6, 8
-    atomadd_d r8, r7, 1                  # old count
-    add r9, r14, 64
-    bgt r9, r8, EMERG_REQ_SLOT, true
-    atomadd_d r8, r7, -1                 # full: undo and clear the flag, so the next spill to that node re-queues it
-    add r5, r5, -1
-    and r5, r5, 0xFFFF
-    sll r5, r5, 2
-    lw r9, EMERG_FLAG_LOW
-    add r9, r9, r5
-    sw_d r14, r9, 0
-    beq r15, r15, CLONE_HOOK_RET2, true
-EMERG_REQ_SLOT:
-    add r7, r6, 4
-    atomadd_d r8, r7, 4                  # old tail
-    and r8, r8, 0xFF
-    add r8, r8, r6
-    add r8, r8, 12
-EMERG_REQ_WAIT:
-    lbu_d r9, r8, 2
-    bne r9, r14, EMERG_REQ_WAIT, false
-    add r5, r5, -1                       # 0x80000000 | q: sh keeps q
-    sh_d r5, r8, 0
-    add r9, r14, 1
-    sb_d r9, r8, 2
+CLONE_HOOK_RET:                          # AI [162]: the [97] give-back is gone: an emergency target is popped only once the switch is certain
 CLONE_HOOK_RET2:
     and r14, r14, 0
     jmp r15, r2
 # CLONE_REQUEST: busy side. Link r8. Uses r9-r14 only (r14 returns 0); restores membits to RAY_QUEUE_HIGH.
 CLONE_REQUEST:
     and r14, r14, 0
-                                         # AI [95]: [90] CLONE_MAX_OWNERS limit removed
-    lw r9, IDLE_QUEUE_HIGH
-    setmembits r9
-    lw r10, IDLE_QUEUE_LOW
-    lw_d r11, r10, 8                     # peek count
-    blte r11, r14, CLONE_REQ_RET, true
-    lw r9, EMERGENCY_QUEUE_HIGH          # AI [100]: per-node request cooldown. {next_allowed, lock} at CLONE_REQ_CD_LOW + q*8 (stack 0).
-    setmembits r9                        #   Without it every owner of a hot node asked independently (no [90] cap): node 5 reached 1756
-    lw r9, ROOT_NODE_ID                  #   cores in run 69, then most of them left at once and the serialized exodus stalled the chip.
-    sll r9, r9, 3
-    lw r11, CLONE_REQ_CD_LOW
-    add r9, r9, r11
-    getclk r12
-    lw r11, CLONE_NEXT_REQ               # AI [137] (Alex): cooldown per requesting core (was per node in DRAM, which capped a node's
-    bgt r11, r12, CLONE_REQ_RET, true    #   growth at one core per cooldown no matter how many owners it had: linear growth)
-    add r13, r9, 4
-    atomadd_d r11, r13, 1
-    bne r11, r14, CLONE_REQ_RET, false   # another owner of my node is requesting right now
+    lw r9, PARKED                        # AI [286] (Alex): a parked core, or one about to park (CLONE_TGT = 1 << 26), never posts
+    bne r9, r14, CLONE_REQ_RET2, false
+    lw r9, CLONE_TGT
+    srl r9, r9, 26
+    add r10, r14, 1
+    beq r9, r10, CLONE_REQ_RET2, false
+    add r9, r14, REQ_ACTIVE
+    atomadd r9, r9, 1
+    bne r9, r14, CLONE_REQ_RET2, false   # another context of this core is posting
+    getclk r12                           # AI [244] (Alex): busy tree. A busy core posts itself (one entry per post; every busy owner
+    lw r11, CLONE_NEXT_REQ               #   may post) into its region's ring; idle cores take the entries (NL_PK_*). No probes, no NACKs,
+    bgt r11, r12, CLONE_REQ_RET, false  #   no branch-core cap. Per-core cooldown as before.   AI [285] (Alex): hint true -> false (taken 44.6% of 35353, Y36 6-18M)
+    lw r11, PUSH_WAIT                    # AI [244] (Alex) rule 2: 4 or more of my contexts are stuck pushing downstream: the bottleneck
+    add r10, r14, 3                      #   is that node, not mine, so do not post ([244h]: was 8)
+    bgt r11, r10, CLONE_REQ_RET, false  # AI [285] (Alex): hint true -> false (taken 1.3% of 19603, Y36 6-18M)
     lw r11, CLONE_REQ_COOLDOWN
     add r12, r12, r11
-    sw r12, CLONE_NEXT_REQ               # AI [137]: my next allowed request = now + cooldown
-    sw_d r14, r13, 0                     # release (late losers' increments are wiped here)
-    lw r9, IDLE_QUEUE_HIGH
-    setmembits r9
-    add r12, r10, 8
-    atomadd_d r11, r12, -1
-    bgt r11, r14, CLONE_REQ_CLAIM, true
-    atomadd_d r11, r12, 1                # undo
-    beq r15, r15, CLONE_REQ_RET, true
-CLONE_REQ_CLAIM:
-    atomadd_d r11, r10, 4                # old head
-    and r11, r11, 0x7FFF
+    sw r12, CLONE_NEXT_REQ
+    jmp r13, MY_IDLE_LEAF                # r9 = my region's ring (uses r10-r12)
+    jmp r13, IDLE_LEAF_ADDR              # membits + r10 = ring base
+    lw_d r11, r10, 8
+    add r12, r14, 768
+    bgt r11, r12, CLONE_REQ_RET, false  # ring nearly full (nobody is taking entries): skip   AI [285] (Alex): hint true -> false (taken 0.0% of 19347, Y36 6-18M)
+    setmembits r14                       # AI [278] (Alex): one outstanding post per core: POSTED[me] (stack 0, + core*4)
+    srl r9, r15, 4
+    sll r9, r9, 2
+    lw r10, POSTED_LOW
+    add r9, r9, r10
+    lw_d r10, r9, 0
+    bne r10, r14, CLONE_REQ_RET, false  #   an entry of mine is still on a ring: no post   AI [285] (Alex): hint true -> false (taken 0.0% of 19347, Y36 6-18M)
+    add r10, r14, 1
+    sw_d r10, r9, 0                      #   set before publishing, so the taker's clear always lands after it
+    jmp r13, MY_IDLE_LEAF                #   back to my ring: r9 = ring (uses r10-r12)
+    jmp r13, IDLE_LEAF_ADDR              #   membits + r10 = ring base
+    add r9, r10, 4
+    atomadd_d r11, r9, 4                 # tail ticket
+    srl r12, r11, 2
+    sll r12, r12, 16
+    srl r12, r12, 16                     # s
+    and r11, r11, 0xFFF
     add r11, r11, r10
-    add r11, r11, 20
-CLONE_REQ_WAIT:
-    lhu_d r12, r11, 2
-    beq r12, r14, CLONE_REQ_WAIT, false  # wait for the enqueuer to publish
-    lhu_d r12, r11, 0                    # idle core id
-    sh_d r14, r11, 2                     # free the slot
-    srl r13, r15, 4
-    beq r12, r13, CLONE_REQ_SELF, false  # never ask myself (AI fix [72]: but drop my registration, or I could never be asked again)
-    lw r11, CLONE_REQ_TABLE_LOW
-    sll r12, r12, 2
-    add r11, r11, r12
-    add r13, r13, 1
-    sw_d r13, r11, 0                     # REASSIGN[idle] = me + 1
-    beq r15, r15, CLONE_REQ_RET, true
-CLONE_REQ_SELF:
-    sw r14, PREVIOUSLY_IDLE              # AI fix [72]
+    add r11, r11, 20                     # my slot
+CR_POST_WAIT:
+    lhu_d r9, r11, 2
+    beq r9, r12, CR_POST_MINE, true
+    jmp r13, RELAX                  # relax()
+    beq r15, r15, CR_POST_WAIT, true
+CR_POST_MINE:
+    add r12, r12, 1
+    sll r12, r12, 16
+    srl r9, r15, 4
+    or r12, r12, r9
+    sw_d r12, r11, 0                     # slot = core | (s + 1) << 16
+    add r9, r10, 8
+    atomadd_d r12, r9, 1                 # count++
 CLONE_REQ_RET:
+    and r14, r14, 0
+    sw r14, REQ_ACTIVE
+CLONE_REQ_RET2:
     lw r9, RAY_QUEUE_HIGH
     setmembits r9
     and r14, r14, 0
     jmp r15, r8
-
-# AI [64]: the routines below were replaced by CLONE_IDLE_HOOK / CLONE_REQUEST ([53]) and are commented out to free SRAM (unchanged text, prefixed '#AI[64] ')
-#AI[64] is_idle_leaf:
-#AI[64]     getclk r3                               # r3 = current_cycle = get_cycle_count()
-#AI[64]     lw r4, LAST_OBSERVED_CYCLE              # r4 = self.last_observed_cycle
-#AI[64]     sub r3, r3, r4                          # r3 = time_diff = current_cycle - last_observed_cycle
-#AI[64]     and r14, r14, 0                         # r14 = 0 (zero register)
-#AI[64]     lw r5, IDLE_WINDOW                      # r5 = IDLE_WINDOW (minimum time between idle checks)
-#AI[64]     bgt r3, r5, PASSED_BRANCH_WINDOW, false # if time_diff <= IDLE_WINDOW goto return (too soon)
-#AI[64]     jmp r15, r2                             # return 0 (not enough time has passed)
-#AI[64] PASSED_BRANCH_WINDOW:
-#AI[64]     lw r4, PREVIOUSLY_IDLE                  # r4 = self.previously_idle
-#AI[64]     beq r4, r14, NOT_PREVIOUSLY_IDLE, false # if previously_idle == 0 goto NOT_PREVIOUSLY_IDLE
-#AI[64]     jmp r15, r2                             # return 0 (already marked idle, nothing to do)
-#AI[64] NOT_PREVIOUSLY_IDLE:
-#AI[64]     getclk r5                               # r5 = current_cycle (fresh timestamp)
-#AI[64]     sw r5, LAST_OBSERVED_CYCLE              # self.last_observed_cycle = current_cycle
-#AI[64]     lw r5, RAYS_PROCESSED                   # r5 = self.rays_processed
-#AI[64]     sw r14, RAYS_PROCESSED                  # self.rays_processed = 0 (reset counter)
-#AI[64]     sll r5, r5, 16                          # r5 = rays_processed << 16 (fixed-point scale for division)
-#AI[64]     div r5, r5, r3                          # r5 = ratio = (rays_processed << 16) / time_diff
-#AI[64]     lw r4, BRANCH_IDLE_THRESHOLD            # r4 = BRANCH_IDLE_THRESHOLD
-#AI[64]     blte r4, r5, ONLY_ENQUEUE_ONCE_IDLE_QUEUE, false # if ratio >= threshold goto ONLY_ENQUEUE_ONCE_IDLE_QUEUE (busy enough)
-#AI[64]     jmp r15, r2                             # return 0 (not idle enough to enqueue)
-#AI[64] ONLY_ENQUEUE_ONCE_IDLE_QUEUE:
-#AI[64]     add r6, r2, 0
-#AI[64]     jmp r2, ADD_IDLE_CORE
-#AI[64]     and r3, r3, 0
-#AI[64]     add r3, r3, PREVIOUSLY_IDLE
-#AI[64]     atomadd r3, r3, 1    
-#AI[64]     and r14, r14, 0                         # r14 = 0 (zero register)
-#AI[64]     add r14, r14, 1
-#AI[64]     jmp r15, r6                             # return 0 (already marked idle, nothing to do)
-
-
-
+NL_TICK:                                 # AI [198] (Alex): node-load controller on context 15 (link r2; uses r4-r14; returns r3 = r14 = 0).
+    and r14, r14, 0                      #   Once per NL_SAMPLE_INT cycles: keep IDLE_CNT in step with my idle flag, then one decision
+    getclk r5                            #   (the rules are at NL_IC_OK).
+    lw r4, NL_NEXT
+    bne r4, r14, NL_HAVE_NEXT, true
+    srl r4, r15, 4
+    mul r4, r4, 7                        # first call: spread the sampling phase over the chip by core id
+    and r4, r4, 0x3FFF
+    add r4, r5, r4
+    sw r4, NL_NEXT
+NL_HAVE_NEXT:
+    bgt r4, r5, NL_RET, false  # AI [285] (Alex): hint true -> false (taken 0.5% of 699232, Y36 6-18M)
+    lw r6, NL_SAMPLE_INT
+    add r4, r4, r6
+    bgt r4, r5, NL_NEXT_OK, true
+    add r4, r5, r6                       # fell behind (long handler): restart the period from now
+NL_NEXT_OK:
+    sw r4, NL_NEXT
+    lw r5, PREVIOUSLY_IDLE               # AI [219] (Alex): keep the chip-wide idle-core count (IDLE_CNT = BR_CNT_LOW + 4, stack 0) in step
+    lw r7, 57212                         # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65404)
+    beq r5, r7, NL_IC_OK, true           #   branch images and not downloaded, so it survives clone reboots and role changes)
+    sw r5, 57212                         # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65404)
+    sub r5, r5, r7                       # +1 registered, -1 unregistered / popped / rebooted
+    lw r7, BR_CNT_LOW
+    add r7, r7, 4
+    setmembits r14                       # stack 0 (r14 = 0)
+    atomadd_d r8, r7, r5
+NL_IC_OK:                                # AI (Alex: [231] [233] [244] [246] [286]): one decision per NL_SAMPLE_INT (50K) on context 15:
+                                         #   1. parked: only look for a busy entry (NL_PK_START) ([286]).
+                                         #   2. reserve: with fewer than 400 idle cores chip-wide, an eligible core may park (below) ([286]).
+                                         #   3. backlog: a DRAM backlog over 128 rays asks for help with the [244g] need probability ([246]).
+                                         #   4. idle (an idle core never asks, [233]): my DRAM queue empty and fewer than 3 forward requests this
+                                         #      window -> idle (PREVIOUSLY_IDLE) and look for busy entries nearest-first (guards: past CLONE_WARMUP,
+                                         #      1000 rays completed, no context stuck pushing). Otherwise unregister.
+                                         #   The other busy triggers (3 full pulls / 50K, 3 rejects / 75K) are event-driven (pull path, reject handler).
+    lw r8, FWD_CNT                       # this window's counters, then start the next window
+    sw r14, FWD_CNT
+    lw r10, CLONE_TGT
+    bne r10, r14, NL_RET, false  # a clone target is pending: decide later   AI [285] (Alex): hint true -> false (taken 0.1% of 695400, Y36 6-18M)
+    lw r6, RAY_QUEUE_HIGH
+    setmembits r6
+    lw r6, RAY_QUEUE_LOW
+    lw_d r7, r6, 24                      # owners of my node
+    lw_d r4, r6, 8                       # rays waiting in my DRAM queue
+    getclk r12                           # rand16 = (clk ^ (r15 << 7)), ^= >> 11 (as [B4])
+    sll r11, r15, 7
+    xor r12, r12, r11
+    srl r11, r12, 11
+    xor r12, r12, r11
+    sll r12, r12, 16
+    srl r12, r12, 16
+    lw r9, PARKED                        # AI [286] (Alex): reserve. A parked core only looks for a busy entry (NL_PK_START)
+    bne r9, r14, NL_PK_START, false
+    add r9, r14, 128                     # AI [286] (Alex): keep ~400 idle cores in reserve. With fewer than 400 idle chip-wide, an
+    bgt r4, r9, RSV_DONE, true           #   eligible core flushes and parks (leaves its node, takes no rays) until a busy entry or an
+    add r9, r14, 2                       #   ownerless queue takes it. Eligible: my node has <= 128 rays waiting and 3+ owners, no context
+    blte r7, r9, RSV_DONE, true          #   stuck pushing, not already idle, no post of mine outstanding or on its way, past warm-up /
+    lw r9, PUSH_WAIT                     #   residency. p = max(400 - idle, 0) / 65536 per core per window (rand16 < 400 - idle): ~1/164
+    bne r9, r14, RSV_DONE, true          #   at an empty reserve, ~50 cores per window. Y36 26-34M: idle hit 0, the root kept 2,454 owners
+    lw r9, PREVIOUSLY_IDLE               #   (their contexts stuck pushing into the full 2444 / 2064 / 1674 rings, so none could go idle)
+    bne r9, r14, RSV_DONE, true          #   and the jammed nodes' posts sat unclaimed with nobody idle to take them.
+    lw r9, REQ_ACTIVE
+    bne r9, r14, RSV_DONE, true
+    lw r9, NL_WANT_REQ
+    bne r9, r14, RSV_DONE, true
+    lw r9, CLONE_WARMUP_DONE
+    beq r9, r14, RSV_DONE, true
+    getclk r9
+    lw r11, CLONE_WARMUP
+    blte r9, r11, RSV_DONE, true
+    setmembits r14                       #   stack 0: IDLE_CNT (BR_CNT_LOW + 4) and POSTED[me]
+    lw r10, BR_CNT_LOW
+    lw_d r11, r10, 4                     #   idle cores chip-wide (registered idle + parked)
+    srl r9, r15, 4
+    sll r9, r9, 2
+    lw r10, POSTED_LOW
+    add r9, r9, r10
+    lw_d r9, r9, 0                       #   POSTED[me]
+    lw r10, RAY_QUEUE_HIGH
+    setmembits r10
+    bne r9, r14, RSV_DONE, true          #   an entry of mine is on a busy ring
+    add r9, r14, 400
+    sub r9, r9, r11                      #   d = 400 - idle
+    blte r9, r12, RSV_DONE, true         #   rand16 >= d (also d <= 0): stay
+    add r9, r14, CLONE_BUSY              # AI [290] (Alex): take the clone slot like every other CLONE_TGT writer. The park wrote its
+    atomadd r9, r9, 1                    #   target without it, over a sweep's (bit 29 | q) or a recruit target, leaking that node's
+    bne r9, r14, RSV_DONE, true          #   emergency flag. RESERVE_PARK / CLONE_FAIL give the slot back.
+    add r9, r14, 1
+    sll r9, r9, 26
+    sw r9, CLONE_TGT                     #   park target (1 << 26): context 0 drains, leaves my node and parks (RESERVE_PARK)
+    sw r14, CLONE_TAKEN
+    beq r15, r15, NL_UNREG, true
+RSV_DONE:
+    lw_d r10, r6, 4                      # AI [246] (Alex): busy from the tick too. Y12 4M: leaf 6466 (1 owner, 3K rays in its DRAM queue,
+    lw_d r11, r6, 0                      #   2.7K contexts waiting) never posted: NoC-delivered rays kept its local queue full, so it never
+    sub r10, r10, r11                    #   pulled from DRAM (full-pull rule) and rarely rejected (reject rule). Every 50K, a DRAM backlog
+    add r11, r14, 8192                   #   (tail - head) > 128 rays asks with the [244g] need probability (owners * rand12 < backlog
+    blte r10, r11, NL_BK_DONE, true      #   bytes); a worker posts via NL_WANT_REQ -> CLONE_REQUEST (rule 2 and the cooldown apply).
+    srl r11, r12, 4                      #   rand12 (r12 = rand16 stays for the rules below)
+    mul r11, r11, r7                     #   owners * rand12 (r7 = owners)
+    bgt r11, r10, NL_BK_DONE, false  # AI [285] (Alex): hint true -> false (taken 32.9% of 4733, Y36 6-18M)
+    add r11, r14, 1
+    sw r11, NL_WANT_REQ
+NL_BK_DONE:
+                                         # AI [233] (Alex): the idle test now comes FIRST and an idle core never asks. In [231] the >800
+                                         #   growth ask ran first for every core, so idle cores with empty nodes recruited idle cores into
+                                         #   those nodes and dropped their own idle registration (Y1: ~21K requests by 3M, ~1,750 leaf cores
+                                         #   idle, too few spawners).
+    bgt r4, r14, NL_Y1_GROW, false  # rays waiting in my DRAM queue: not idle   AI [285] (Alex): hint true -> false (taken 11.2% of 694983, Y36 6-18M)
+    add r10, r14, 2                      # AI [Y34] (Alex): Y16r leaf idle rule: idle below 3 forwards per window ([262] reverted)
+                                         #   2,742 non-idle leaf cores failed only this test; the 5699/6338 owners got a median ~5 per window.
+    bgt r8, r10, NL_Y1_GROW, true        # 3 or more forward requests this window: not idle
+    beq r15, r15, NL_Y1_IDLE, true       # idle: register (below); never ask
+NL_Y1_GROW:                              # working core: not idle
+    beq r15, r15, NL_UNREG, true         # AI [244] (Alex): the [231] >800-idle growth ask is removed: a working core is just not idle
+NL_Y1_IDLE:
+    getclk r5
+    lw r4, CLONE_WARMUP
+    blte r5, r4, NL_RET, false  # [84] warm-up, [100] residency after a clone boot, [192] 500K after a NACK   AI [285] (Alex): hint true -> false (taken 16.5% of 100925, Y36 6-18M)
+    lw r4, CLONE_WARMUP_DONE
+    bne r4, r14, NL_WARM, true
+    lw r6, RAYS_COMPLETED_HIGH           # [136]: no registration before 1000 rays have completed
+    setmembits r6
+    lw r6, RAYS_COMPLETED_LOW
+    lw_d r6, r6, 0
+    add r4, r14, 1000
+    bgt r4, r6, NL_RET, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 18, Y36 6-18M)
+    add r4, r14, 1
+    sw r4, CLONE_WARMUP_DONE
+NL_WARM:
+    lw r5, PUSH_WAIT                     # AI [244d]: a core with contexts stuck pushing (holding tickets) cannot drain, so it is
+    bne r5, r14, NL_UNREG, false  #   not idle: Y11 2M had 727 cores holding a picked busy entry they could not act on (714 with   AI [285] (Alex): hint true -> false (taken 0.1% of 84293, Y36 6-18M)
+                                         #   9-12 contexts pushing); the entry was lost when context 15 timed the target out.
+    add r5, r14, 1
+    sw r5, PREVIOUSLY_IDLE               # AI [244]: idle (counted in IDLE_CNT); there is no idle-tree entry any more
+NL_PK_START:                             # AI [244] (Alex): busy tree. An idle core no longer waits on an idle tree: it looks for busy
+    add r4, r14, CLONE_BUSY              #   cores (who post themselves, CLONE_REQUEST) nearest-first, takes one entry, and becomes a copy
+    atomadd r4, r4, 1                    #   of that core's node (recruit target with no reply, bit 27; the busy core is the NoC donor).
+    bne r4, r14, NL_RET, false  # the clone slot is taken (an emergency claim): look again next window   AI [285] (Alex): hint true -> false (taken 0.1% of 84202, Y36 6-18M)
+    jmp r13, MY_IDLE_LEAF                # r9 = my region's ring (uses r10-r12)
+    add r5, r9, 0
+    and r4, r4, 0                        # k
+NL_PK_LOOP:                              # ring (mine XOR k), k = 0..31: own region, then the sibling subtree at each level up
+    add r10, r14, 32
+    beq r4, r10, NL_PK_NONE, false
+    xor r9, r4, r5
+    jmp r13, IDLE_LEAF_ADDR              # membits + r10 = ring base
+    lw_d r11, r10, 8                     # busy entries waiting there
+    blte r11, r14, NL_PK_NEXT, true
+    add r12, r10, 8
+    atomadd_d r11, r12, -1
+    bgt r11, r14, NL_PK_CLAIM, true
+    atomadd_d r11, r12, 1                # lost the race: undo
+    beq r15, r15, NL_PK_NEXT, true
+NL_PK_CLAIM:
+    atomadd_d r11, r10, 4                # t = old head
+    srl r9, r11, 2                       # expected seq = t / 4 + 1 mod 2^16
+    add r9, r9, 1
+    sll r9, r9, 16
+    srl r9, r9, 16
+    and r11, r11, 0xFFF
+    add r11, r11, r10
+    add r11, r11, 20                     # slot
+NL_PK_WAIT:
+    lhu_d r12, r11, 2
+    beq r12, r9, NL_PK_READY, true       # published
+    jmp r13, RELAX                  # relax()
+    beq r15, r15, NL_PK_WAIT, true
+NL_PK_READY:
+    lhu_d r12, r11, 0                    # busy core id
+    add r9, r9, 1023                     # free the entry for the next lap: seq = s + 1024
+    sh_d r9, r11, 2
+    srl r11, r12, 15                     # AI [249]: bit 15 = a spawner-growth entry (its node has no backlog by design)
+    and r12, r12, 0x1FFF
+NL_PK_CAPOK:
+    setmembits r14                       # AI [282] (Alex): POSTED is on stack 0. The [281] block that was commented out for Y34 held the only
+                                         #   setmembits r14 on this path, so the clear below went to the ring's stack and POSTED[poster] stayed 1
+                                         #   (Y34 6M: 2,102 cores stuck, unable to post again; Y29 had the cap block, so no leak)
+    sll r9, r12, 2                       # AI [278] (Alex): one outstanding post per core. The entry is consumed (taken or dropped):
+    lw r13, POSTED_LOW                   #   POSTED[poster] = 0 (stack 0, + core*4) so the poster may post again
+    add r9, r9, r13
+    sw_d r14, r9, 0
+    srl r13, r15, 4
+    beq r12, r13, NL_PK_LOOP, false  # my own old entry: drop it and look again   AI [285] (Alex): hint true -> false (taken 0.0% of 37970, Y36 6-18M)
+    bne r11, r14, NL_PK_GO, false  # AI [249]: spawner-growth entry: no backlog check ([247] dropped them all: Y14 ramp)   AI [285] (Alex): hint true -> false (taken 0.2% of 37970, Y36 6-18M)
+    setmembits r14                       # AI [247] (Alex): check before switching. The entry may be stale (Y13 4M: 4,546 owners on
+    sll r9, r12, 3                       #   leaf 6338 with 2 rays queued; 2,546 recruits still joining it): read the busy core's node now
+    add r9, r9, 20000                    #   (boot table 20000 + core*8 on stack 0: word 0 = queue index q)
+    lw_d r9, r9, 0
+    sll r9, r9, 3
+    lw r10, LSW_NODE_TABLE_LOW
+    add r9, r9, r10                      #   node table + q*8: queue (high, low)
+    lw_d r10, r9, 0
+    lw_d r11, r9, 4
+    setmembits r10
+    lw_d r9, r11, 4                      #   tail
+    lw_d r10, r11, 0                     #   head
+    sub r9, r9, r10                      #   backlog bytes
+    add r10, r14, 8192
+    blte r9, r10, NL_PK_LOOP, true       #   128 rays or fewer now: not busy any more, drop the entry and look again
+NL_PK_GO:
+    sll r12, r12, 4
+    add r9, r14, 9
+    sll r9, r9, 27                       # bit 30 (recruit target) | bit 27 (no ACK / NACK to send)
+    or r12, r12, r9
+    sw r12, CLONE_TGT                    # context 0 drains and switches (CLONE_IDLE_HOOK), as for an accepted recruit
+    getclk r9
+    sw r9, CLONE_TGT_TIME
+    sw r14, CLONE_TAKEN
+    sw r14, PREVIOUSLY_IDLE              # leaving: no longer idle
+    beq r15, r15, NL_RET, true
+NL_PK_NEXT:
+    add r4, r4, 1
+    beq r15, r15, NL_PK_LOOP, true
+NL_PK_NONE:
+    sw r14, CLONE_BUSY                   # nothing to take: free the clone slot, stay idle, look again next window
+    beq r15, r15, NL_RET, true
+NL_UNREG:
+    and r14, r14, 0                      # filler: keeps the image size ([237])
+    sw r14, PREVIOUSLY_IDLE              # AI [244]: not idle this window: drop the idle flag (nothing is registered anywhere)
+NL_RET:
+    and r3, r3, 0
+    and r14, r14, 0
+    jmp r15, r2
+MY_IDLE_LEAF:                            # AI [162]: link r13. r9 = my 16x16 region's idle-tree leaf (bits rx0 ry0 rx1 ry1 rx2). Uses r10-r12.
+    srl r9, r15, 4                       # core id = y * 128 + x
+    and r10, r9, 127
+    srl r10, r10, 4                      # rx = x >> 4 (0-7)
+    srl r11, r9, 11                      # ry = y >> 4 (0-3)
+    and r9, r10, 1
+    and r12, r11, 1
+    sll r12, r12, 1
+    or r9, r9, r12
+    and r12, r10, 2
+    sll r12, r12, 1
+    or r9, r9, r12
+    and r12, r11, 2
+    sll r12, r12, 2
+    or r9, r9, r12
+    and r12, r10, 4
+    sll r12, r12, 2
+    or r9, r9, r12
+    jmp r15, r13
+IDLE_LEAF_ADDR:                          # AI [162]: link r13. r9 = leaf -> membits + r10 = its queue base. Uses r11-r12.
+    srl r10, r9, 3                       #   the queue lives on its region's stack: 4*ry1 + 2*rx2 + rx1
+    and r10, r10, 1
+    sll r10, r10, 1
+    srl r11, r9, 4
+    and r11, r11, 1
+    or r10, r10, r11                     # high = stack >> 1 = 2*ry1 + rx2
+    setmembits r10
+    srl r11, r9, 2
+    and r11, r11, 1
+    sll r11, r11, 31                     # bit 31 = stack & 1 = rx1
+    lw r10, IDLE_TREE_BASE
+    or r10, r10, r11
+    sll r12, r9, 13                      # 8 KB per leaf queue
+    add r10, r10, r12
+    jmp r15, r13
+RECRUIT_NACK_SEND:                       # AI [162]: link r13. r7 = requester core*16 + ctx in its low 17 bits. Uses r9-r10.
+    srl r9, r7, 27                       # AI [244]: bit 27 = busy-tree pick: nobody to NACK
+    and r9, r9, 1
+    and r10, r10, 0
+    bne r9, r10, RNS_GATE, true
+    and r9, r7, 0xF
+    add r9, r9, 16
+    srl r10, r7, 4
+    and r10, r10, 0x1FFF
+    sll r10, r10, 6
+    or r10, r10, r9
+    lw r9, RECRUIT_NACK
+    sendflit r9, r10
+RNS_GATE:
+    getclk r9                            # AI [192] (Alex): a core that NACKs may not register as idle for NACK_NO_IDLE cycles:
+    lw r10, NACK_NO_IDLE                 #   push the idle-registration gate (CLONE_WARMUP, checked by every registration path)
+    add r9, r9, r10                      #   to now + 500K, unless it is already later. Still uses r9-r10 only.
+    lw r10, CLONE_WARMUP
+    blte r9, r10, RNS_RET, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 2068, Y36 6-18M)
+    sw r9, CLONE_WARMUP
+RNS_RET:
+    jmp r15, r13
+SLOT_UPD_INTERRUPT_36:                   # AI [184] (Alex): mailbox 36: my new index in my node's core list. Same convention as
+    add r4, r8, 0                        #   RECRUIT_INTERRUPT (return address r8 -> r4; uses r4, r6, r7, r14).
+    intdis 36
+    and r14, r14, 0
+    add r6, r14, 36
+    nonblock r7, r6
+    bne r7, r14, SU36_HAVE, true
+    intena 36
+    jmp r15, r4
+SU36_HAVE:
+    block r7, r6
+    sw r7, CLONE_MY_SLOT
+    intena 36
+    jmp r15, r4
+RECRUIT_INTERRUPT:                       # AI [162]: pipe 35 (context 15 only): {requester core*16 + ctx}. Accept if I am registered idle
+    add r4, r8, 0                        #   and the clone slot is free (context 0 then drains and ACKs or NACKs); else NACK now.
+    intdis 35                            #   Same handler convention as EAT_RAY_INTERRUPT (return address r8 -> r4; uses r4, r6-r14).
+    and r14, r14, 0
+    add r6, r14, 35
+    nonblock r7, r6
+    bne r7, r14, RI_GO, true
+    intena 35
+    jmp r15, r4
+RI_GO:
+    block r7, r6
+    lw r9, PREVIOUSLY_IDLE
+    beq r9, r14, RI_NACK, true           # not (or no longer) registered idle
+    lw r9, REQ_ACTIVE
+    bne r9, r14, RI_NACK, true           # I am recruiting myself
+    add r9, r14, CLONE_BUSY
+    atomadd r9, r9, 1
+    bne r9, r14, RI_NACK, true           # the clone slot is taken (an emergency claim)
+    add r9, r14, 1
+    sll r9, r9, 30
+    or r9, r9, r7
+    sw r9, CLONE_TGT
+    getclk r9
+    sw r9, CLONE_TGT_TIME
+    sw r14, CLONE_TAKEN
+    sw r14, PREVIOUSLY_IDLE              # popped from the tree: no longer registered
+    intena 35
+    jmp r15, r4
+RI_NACK:
+    sw r14, PREVIOUSLY_IDLE              # AI [243] fix of [237]: my tree entry was just popped, so drop the registration too (the core registers again later). Without this, a popped core that NACKed (recruiting itself / clone slot busy) stayed flagged idle with no tree entry forever: Y9 had 4,367 flagged, 7 entries
+    jmp r13, RECRUIT_NACK_SEND
+    intena 35
+    jmp r15, r4
 
 triangle_intersect: 
     #void Triangle_Intersect(Triangle *tri, Ray *ray, Vertex *vertices)
@@ -1940,18 +1896,18 @@ triangle_intersect:
     sw r7, r4, 36
     sw r9, r4, 40
     fplt r6, r10, r8
-    beq r6, r10, TRIANGLE_INTERSECT_ELSE_BLOCK_1, false   # AI fix [87]: was bne, so det > 0 got the det < 0 test (reject u > 0) and vice versa:
+    beq r6, r10, TRIANGLE_INTERSECT_ELSE_BLOCK_1, true  # AI fix [87]: was bne, so det > 0 got the det < 0 test (reject u > 0) and vice versa:   AI [285] (Alex): hint false -> true (taken 51.9% of 26379788, Y36 6-18M)
                                                           #   every triangle was rejected (run 53: 1301 det checks, 0 past the u/v tests)
     fplt r6, r12, r10
     fplt r7, r8, r12
     or r6, r6, r7
-    bne r6, r10, TRIANGLE_INTERSECT_RETURN, true
+    bne r6, r10, TRIANGLE_INTERSECT_RETURN, false  # AI [285] (Alex): hint true -> false (taken 44.5% of 12678585, Y36 6-18M)
     beq r15, r15, TRIANGLE_INTERSECT_END_IF_BLOCK_1, true
 TRIANGLE_INTERSECT_ELSE_BLOCK_1:
     fplt r6, r10, r12
     fplt r7, r12, r8
     or r6, r6, r7
-    bne r6, r10, TRIANGLE_INTERSECT_RETURN, true
+    bne r6, r10, TRIANGLE_INTERSECT_RETURN, false  # AI [285] (Alex): hint true -> false (taken 46.4% of 13701108, Y36 6-18M)
 TRIANGLE_INTERSECT_END_IF_BLOCK_1:
     sw r11, r4, 44
     sw r13, r4, 48
@@ -1982,7 +1938,7 @@ TRIANGLE_INTERSECT_END_IF_BLOCK_1:
     fpstoreacc.32 r7 #r7 = v_unscaled
     fpadd.32 r12, r7, r12 #r12 = uv_sum
     fplt.32 r13, r11, r8 #r8 = det
-    beq r13, r11, TRIANGLE_INTERSECT_ELSE_BLOCK_2, false
+    beq r13, r11, TRIANGLE_INTERSECT_ELSE_BLOCK_2, true  # AI [285] (Alex): hint false -> true (taken 51.1% of 14383411, Y36 6-18M)
     fplt.32 r5, r7, r11
     fplt.32 r6, r8, r12
     or r5, r5, r6
@@ -2008,7 +1964,7 @@ TRIANGLE_INTERSECT_END_IF_BLOCK_2:
     lw r7, r0, 36
     fpmul.32 r7, r7, r8 #tmax_scaled
     fplt.32 r9, r11, r8
-    beq r9, r11, TRIANGLE_INTERSECT_ELSE_BLOCK_3, false
+    beq r9, r11, TRIANGLE_INTERSECT_ELSE_BLOCK_3, true  # AI [285] (Alex): hint false -> true (taken 50.0% of 8335470, Y36 6-18M)
     fplt.32 r6, r5, r6
     fplt.32 r7, r7, r5
     or r6, r6, r7
@@ -2030,7 +1986,6 @@ TRIANGLE_INTERSECT_END_IF_BLOCK_3:
     lw r6, r6, 0
     sw r6, r0, 56
     beq r15, r15, TRIANGLE_INTERSECT_RETURN, true
-
 
 RECIPROCAL:
     lw r11, NEG_MAX                     # r11 = 0x80000000
@@ -2056,31 +2011,29 @@ RECIPROCAL:
     setmembits r14, r14
     jmp r15, r10
 
-INV_SQRT:
-    srl r10, r8, 11                     # r10 = index = len_sq >> 11 (top 15 bits as table index)
-    lw r11, INV_SQRT_TABLE_HIGH         # r11 = inv_sqrt_table_high
-    setmembits r11, r11                 # swap membits (r11 = old membits, membits = INV_SQRT_TABLE_HIGH)
-    lw r12, INV_SQRT_TABLE_LOW          # r12 = inv_sqrt_table_low
-    srl r13, r8, 23
-    sub r13, r13, 381
+INV_SQRT:                                # AI [205] (Alex): back for the final pass, with the [204] exponent fix (380, not 381). Link r9,
+    srl r10, r8, 11                      #   r8 in / out (= 1/sqrt(r8)), clobbers r10-r14, membits restored
+    lw r11, INV_SQRT_TABLE_HIGH
+    setmembits r11, r11                  # swap membits (r11 = old membits)
+    lw r12, INV_SQRT_TABLE_LOW
+    srl r13, r8, 23                      # E
+    sub r13, r13, 380                    # 380 - E (imm sub = imm - rs)
     srl r13, r13, 1
-    sll r13, r13, 23
+    sll r13, r13, 23                     # result exponent
     and r10, r10, 0x1FFF
-    sll r10, r10, 2                     # r10 = index << 2 (* 4 bytes per entry)
-    add r12, r12, r10                   # r12 = &inv_sqrt_table[index]
-    lw_d r12, r12, 0                    # r12 = est = load_dram_word(table_addr)
+    sll r10, r10, 2
+    add r12, r12, r10
+    lw_d r12, r12, 0                     # seed mantissa (table: odd E 1/sqrt(1+m), even E sqrt2/sqrt(1+m))
     or r12, r12, r13
-    lw r13, HALF                        # r13 = 0.5f
-    fpmul.32 r13, r13, r8              # r13 = 0.5 * len_sq
-    lw r14, ONE_POINT_FIVE              # r14 = 1.5f
-    fpmul.32 r13, r13, r12             # r13 = 0.5 * len_sq * est
-    fpmul.32 r13, r13, r12             # r13 = 0.5 * len_sq * est * est
-    fpsub.32 r8, r14, r13              # r8 = 1.5 - 0.5*len_sq*est*est
-    fpmul.32 r8, r8, r12               # r8 = est * (1.5 - 0.5*len_sq*est*est) = refined inv_sqrt
-    setmembits r11                      # restore old membits (r11 holds saved value)
-    jmp r15, r9                              # return (result in r8)    
-
-
+    lw r13, HALF
+    fpmul.32 r13, r13, r8
+    lw r14, ONE_POINT_FIVE
+    fpmul.32 r13, r13, r12
+    fpmul.32 r13, r13, r12
+    fpsub.32 r8, r14, r13                # 1.5 - 0.5*x*est^2
+    fpmul.32 r8, r8, r12                 # one Newton step (max rel. error ~1.5e-7 over 1e-6..1e8, checked offline)
+    setmembits r11
+    jmp r15, r9
 
 AABB_INTERSECT: #do not use r4, r9. r0 = ray, r1 = node, r7 = 0
     lw r2, r1, 0                        
@@ -2097,8 +2050,8 @@ AABB_INTERSECT: #do not use r4, r9. r0 = ray, r1 = node, r7 = 0
     fpminmax.32 r13, r2, r3, false          # tmax = min(tmax, ray->t_max)
     lw r10, EPSILON                     # AI [109]: epsilon stays in r10 for the y/z axes
     fpminmax.32 r12, r12, r10, true     # AI [109]: tmin = max(tmin, epsilon), so one compare covers both
-    fplt.32 r11, r12, r13               #   "tmin < tmax" and "epsilon < tmax" (was 2 compares + and per axis)
-    beq r7, r11, AABB_INTERSECT_RETURN, false  # if (tmax < EPSILON) return false
+    fplt.32 r11, r13, r12               # AI [228]: r11 = 1 on MISS (tmax < tmin). Flat boxes (tmin == tmax) now hit
+    bne r7, r11, AABB_INTERSECT_RETURN, false  # AI [228]: miss -> return r11 = 1
     #doing y now
     lw r2, r1, 8
     lw r3, r0, 4
@@ -2112,8 +2065,8 @@ AABB_INTERSECT: #do not use r4, r9. r0 = ray, r1 = node, r7 = 0
     fpminmax.32 r3, r2, r3, true          # float tmax = max(t1, t2)
     fpminmax.32 r13, r13, r3, false          # tmax = min(tmax, ray->t_max)
     fpminmax.32 r12, r12, r5, true          # tmin = max(tmin, t1)
-    fplt.32 r11, r12, r13               # AI [109]: tmin already includes epsilon
-    beq r7, r11, AABB_INTERSECT_RETURN, false  # if (tmax < EPSILON) return false
+    fplt.32 r11, r13, r12               # AI [228]: r11 = 1 on MISS (tmax < tmin). Flat boxes (tmin == tmax) now hit
+    bne r7, r11, AABB_INTERSECT_RETURN, false  # AI [228]: miss -> return r11 = 1
     #doing z now
     lw r2, r1, 16                           # r2 = node->z_min
     lw r3, r0, 8                            # r3 = ray->oz
@@ -2127,7 +2080,7 @@ AABB_INTERSECT: #do not use r4, r9. r0 = ray, r1 = node, r7 = 0
     fpminmax.32 r3, r2, r3, true            # r3 = max(tz1, tz2)
     fpminmax.32 r13, r13, r3, false         # tmax = min(tmax, max(tz1, tz2))
     fpminmax.32 r12, r12, r5, true          # tmin = max(tmin, min(tz1, tz2))
-    fplt.32 r11, r12, r13               # AI [109]: tmin already includes epsilon
+    fplt.32 r11, r13, r12               # AI [228]: r11 = 1 on MISS (tmax < tmin). Flat boxes (tmin == tmax) now hit
     beq r15, r15, AABB_INTERSECT_RETURN, true # return r11
 
 #UNCONDITIONAL BRANCH
@@ -2137,9 +2090,9 @@ EAT_RAY_INTERRUPT: #working with r6-r14
     intdis 32                               # disable_interrupts(channel)
     nonblock r7, 32                             # r7 = nb_recv(channel) (0 if no message waiting)
     and r14, r14, 0                         # r14 = 0 (zero register)
-    bne r14, r7, CONTINUE_WITH_EAT_RAY_INTERRUPT, true  # if message waiting goto CONTINUE_WITH_EAT_RAY_INTERRUPT
+    bne r14, r7, CONTINUE_WITH_EAT_RAY_INTERRUPT, false  # if message waiting goto CONTINUE_WITH_EAT_RAY_INTERRUPT   AI [285] (Alex): hint true -> false (taken 29.7% of 27707473, Y36 6-18M)
     nonblock r7, 33                         # AI fix [122b]: also take pipe 33. Interrupt enables survive a clone reboot, so a former
-    bne r14, r7, EAT_RAY_FROM_33, true      #   branch core can have 33 enabled; a request left there made that context re-enter
+    bne r14, r7, EAT_RAY_FROM_33, false  #   branch core can have 33 enabled; a request left there made that context re-enter   AI [285] (Alex): hint true -> false (taken 0.0% of 19476919, Y36 6-18M)
     intena 32                               #   this handler forever. It now gets the normal wrong-core reject below.
     jmp r15, r4                             # return
 EAT_RAY_FROM_33:
@@ -2148,6 +2101,9 @@ EAT_RAY_FROM_33:
 CONTINUE_WITH_EAT_RAY_INTERRUPT:
     block r7, 32                                # r7 = blocking_recv(channel) (full flit value)
 EAT_RAY_GOT:
+    lw r6, FWD_CNT                          # AI [231] (Alex, Y1): one more forward request this window (idle rule)
+    add r6, r6, 1
+    sw r6, FWD_CNT
     add r5, r7, 0                           # save full message
     and r6, r15, 0xF                        # save return address to per-thread SRAM slot
     sll r6, r6, 2
@@ -2181,13 +2137,19 @@ NODE_IDS_MATCH:
     bne r14, r7, reject_ray_interrupt, false # if flushing_queue != 0 goto reject_ray_interrupt
     lbu r9, r0, 63                          # r7 = ray->active_ray (byte at ray+63)
     add r7, r0, 0                           # r9 = local_queue = ray base address
-    bne r14, r14, RECEIVE_RAY_DATA, false   # AI fix: never taken (see branch EAT_RAY_INTERRUPT): direct deposit skipped r1 = ROOT_NODE_ADDRESS and word40 = BRANCH_LOCAL_LEAF_INDEX
     add r9, r14, RAY_QUEUE_CNT                # r9 = sender ray queue base address
-    add r10, r9, 2064                       # AI fix [124]: r10 = &used (RAY_QUEUE_HEAD + 2072, spare part of RAY_QUEUE_ENTRIES):
-    atomadd r7, r10, 1                      #   slots taken and not yet freed by their consumer (see branch [124])
-    add r12, r14, 16                        # r12 = 16 (max queue entries)
-    bgt r12, r7, SPACE_COUNT_UP, true     # if old_used < 16: reserve
-    atomadd r7, r10, -1                     # full: undo
+    add r7, r9, 4                           # AI [270] (Alex): try_push (see branch). r9 = RAY_QUEUE_CNT; slots at +4 .. +1028
+    add r12, r9, 1028
+LQ_PUSH_SCAN:
+    lw r10, r7, 44                          # peek the slot state
+    bne r10, r14, LQ_PUSH_NEXT, false  # AI [285] (Alex): hint true -> false (taken 46.6% of 15194753, Y36 6-18M)
+    add r10, r7, 44
+    atomadd r11, r10, 1                     # try to claim
+    beq r11, r14, LQ_PUSH_WON, true
+    atomadd r11, r10, -1                    # lost the race: undo
+LQ_PUSH_NEXT:
+    add r7, r7, 64
+    bgt r12, r7, LQ_PUSH_SCAN, true
     add r7, r14, 7                          # r7 = reject_ray = 7 (reject code)
     sll r7, r7, 24                          # r7 = reject_ray << 24
     srl r9, r8, 4 # was and r9, r8, 0xF0    # r9 = core_id high nibble
@@ -2197,34 +2159,29 @@ NODE_IDS_MATCH:
     add r8, r8, 16                          # r8 = thread_id + 16 (send channel)
     or r9, r9, r8                           # r9 = destination flit
     sendflit r7, r9                         # send_flit(reject_ray << 24, dest) (queue full)
-    getclk r7                               # AI [143] (Alex): busyness. Time the rejects: one within IDLE_WINDOW (50K) of the previous
-    lw r9, REJ_LAST_TS                      #   reject adds to REJ_CNT, an older one starts it over at 1. SRAM / ALU only after the
-    sub r9, r7, r9                          #   sendflit, so no context switch can split it (contexts switch only on yield, blocking
-    sw r7, REJ_LAST_TS                      #   receives and not-ready registers): no atomics needed even if several contexts reject.
-    lw r10, IDLE_WINDOW
-    lw r12, REJ_CNT
-    add r12, r12, 1
-    bgt r10, r9, REJ_CNT_KEEP, true
-    and r12, r12, 0
-    add r12, r12, 1
+    getclk r7                               # AI [231] (Alex, Y1): BUSY: 3 rejects within Y1_REJ_WIN (75K) -> ask for help. REJ_CNT = time
+    lw r9, REJ_CNT                          #   of the reject two before this one, REJ_LAST_TS = the previous one (accepted rays in between
+    lw r10, REJ_LAST_TS                     #   do not reset it). The request goes out from the next worker in ray_done (NL_WANT_REQ).
+    sw r10, REJ_CNT
+    sw r7, REJ_LAST_TS
+    beq r9, r14, REJ_CNT_KEEP, true         # fewer than 3 rejects so far
+    sub r9, r7, r9
+    lw r10, Y1_REJ_WIN
+    blte r10, r9, REJ_CNT_KEEP, false  # the 3rd-last is older than the window   AI [285] (Alex): hint true -> false (taken 43.2% of 43948, Y36 6-18M)
+    sw r14, REJ_CNT                         # start over after asking
+    sw r14, REJ_LAST_TS
+    add r9, r14, 1
+    sw r9, NL_WANT_REQ
 REJ_CNT_KEEP:
-    sw r12, REJ_CNT
     intena 32                               # enable_interrupts(channel)
     jmp r15, r4                             # return
-SPACE_COUNT_UP:
-    atomadd r7, r9, 1                       # AI fix [124]: count = rays available to consumers
-SPACE_IN_QUEUE:
-    add r9, r9, -4                          # r9 = &queue.tail_relative (back up to tail field)
-    atomadd r7, r9, 64                      # r7 = old_tail = atomic_add(&queue.tail_relative, 64)
-    and r7, r7, 0x3FF                       # r7 = tail_relative & 0x3FF (wrap within queue)
-    add r7, r9, r7                          # r7 = queue_base + tail_relative
-    add r7, r7, 8                           # r7 = slot_addr (skip count+tail fields to reach slots)
+LQ_PUSH_WON:                                # AI [270]: r7 = my slot
+    atomadd r11, r9, 1                      # count++ (claimed, not yet freed; r9 = RAY_QUEUE_CNT)
 RECEIVE_RAY_DATA:
     add r9, r14, 5                          # r9 = ray_ack = 5 (ack code)
     sll r9, r9, 24                          # r9 = ray_ack << 24
     or r9, r9, r15                          # r9 = ray_ack << 24 | self (thread_id in low bits)
-    srl r10, r8, 4
-    #and r10, r8, 0xF0                       # r10 = core_id high nibble
+    srl r10, r8, 4                          # r10 = core_id high nibble
     sll r10, r10, 19                         # r10 = high nibble shifted to channel position
     srl r10, r10, 13
     and r8, r8, 0xF                         # r8 = core_id low nibble (thread_id)
@@ -2232,7 +2189,6 @@ RECEIVE_RAY_DATA:
     or r10, r10, r8                         # r10 = destination flit
     sendflit r9, r10                        # send_flit(ray_ack << 24 | self, dest) (signal ready to receive)
     and r8, r15, 0xF                        # r8 = self.thread_id (receive channel low bits)
-    add r8, r8, 0                           # AI fix: read ray data from the data mailbox (thread_id), not 16+thread_id
     block r9, r8                            # r9  = ray_data[0]  = blocking_recv(channel)
     block r10, r8                           # r10 = ray_data[1]
     block r11, r8                           # r11 = ray_data[2]
@@ -2256,7 +2212,7 @@ RECEIVE_RAY_DATA:
     sw r9, r7, 32                           # slot[32] = ray_data[8]
     sw r10, r7, 36                          # slot[36] = ray_data[9]
     sw r11, r7, 40                          # slot[40] = ray_data[10]
-    sw r12, r7, 44                          # slot[44] = ray_data[11]
+#AI[270]    sw r12, r7, 44                          # slot[44] = ray_data[11]   AI [270]: word 11 is the slot state now
     block r9, r8                            # r9  = ray_data[12]
     block r10, r8                           # r10 = ray_data[13]
     block r11, r8                           # r11 = ray_data[14]
@@ -2265,8 +2221,10 @@ RECEIVE_RAY_DATA:
     sw r10, r7, 52                          # slot[52] = ray_data[13]
     sw r11, r7, 56                          # slot[56] = ray_data[14]
     sw r12, r7, 60                          # slot[60] = ray_data[15]
-    add r9, r14, 1                          # AI fix [83]: publish the slot only now. RAY_QUEUE_CNT was bumped before the 16 words arrived
-    sb r9, r7, 63                           #   (the `block` receives switch contexts), so ray_done could copy a half-empty slot: zero rays
+#AI[270]    add r9, r14, 1                          # AI fix [83]: publish the slot only now. RAY_QUEUE_CNT was bumped before the 16 words arrived
+#AI[270]    sb r9, r7, 63                           #   (the `block` receives switch contexts), so ray_done could copy a half-empty slot: zero rays
+    add r9, r7, 44                          # AI [270]: publish (state +64) after all 16 words are in
+    atomadd r9, r9, 64
                                             #   (run 49: ~1800 leaf contexts stuck traversing all-zero rays). Consumers now wait for byte 63.
     and r9, r14, 0                          # reset EAT_RAY_RETURN_ADDR[tid] = -1
     add r9, r9, -1
@@ -2280,16 +2238,42 @@ RECEIVE_RAY_DATA:
     intena 32                               # enable_interrupts(channel)
     jmp r15, r4                             # return
 
-
-
-
-
 IRQ_CTX:                                 # AI [115]: dedicated interrupt context (15). Handlers return to the yield.
     intena 32
     intena 33                            # AI [122b]: back on (was off in [116b]): the leaf handler now takes 33 too, so a stray
     intena 34                            #   request there gets a reject instead of waiting forever.
+    intena 35                            # AI [162]: recruit requests
+    intena 36                            # AI [184]: core-list index updates
+    and r3, r3, 0                        # AI [162]: r3 = 0 for this loop (handlers use r4-r14)
 IRQ_CTX_LOOP:
     yield r8
+    yield r8                             # AI [222] (Alex): 4 yields per context-15 idle pass (was 1): interrupts are still served at
+    yield r8                             #   every yield, but the NL_NEXT / CLONE_TGT check (5 instructions) runs every 4th turn
+    yield r8
+    getclk r9                            # AI [203] (Alex): cheaper context 15 pass: test NL_NEXT here instead of calling NL_TICK every
+    lw r10, NL_NEXT                      #   pass (6 instructions and 2 taken branches per idle pass, was 12 and 4). NL_NEXT = 0 at boot,
+    bgt r10, r9, IRQ_NL_SKIP, true       #   so the first pass still calls NL_TICK, which sets the phase-spread first sample time
+#AI[203] jmp r2, NL_TICK                      # AI [198] (Alex): node-load controller (sampling, busy / idle decisions)
+    jmp r2, NL_TICK                      # AI [198] (Alex): node-load controller; returns r3 = r14 = 0
+IRQ_NL_SKIP:
+    lw r7, CLONE_TGT                     # AI [162]: a recruit target context 0 has not taken within IDLE_WINDOW gets its NACK here
+    beq r7, r3, IRQ_CTX_LOOP, true
+    srl r9, r7, 30
+#AI[285]beq r9, r3, IRQ_CTX_LOOP, true       #   (bit 28 / 29 targets belong to context 0)
+    beq r9, r3, IRQ_CTX_LOOP, false  # AI [285] (Alex): hint true -> false (taken 30.0% of 70269, Y36 6-18M)
+    getclk r9
+    lw r10, CLONE_TGT_TIME
+    sub r9, r9, r10
+    lw r10, NACK_TIMEOUT                 # AI [193] (Alex): untaken recruit target NACKed after 30K (was IDLE_WINDOW, 50K)
+    bgt r10, r9, IRQ_CTX_LOOP, true
+    add r9, r3, CLONE_TAKEN
+    atomadd r9, r9, 1
+#AI[285]bne r9, r3, IRQ_CTX_LOOP, true       # context 0 took it
+    bne r9, r3, IRQ_CTX_LOOP, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 46, Y36 6-18M)
+    jmp r13, RECRUIT_NACK_SEND
+    sw r3, CLONE_TGT
+    sw r3, CLONE_TAKEN
+    sw r3, CLONE_BUSY
     beq r15, r15, IRQ_CTX_LOOP, true
 NOC_GEO_RECEIVE:                         # AI [102]: link r13, r14 = 0. NoC clone boot: receive the geometry from a live owner of my node
                                          #   (Alex's original protocol: the requester streams its SRAM contents over the NoC) instead of the
@@ -2322,14 +2306,9 @@ NOC_RX_DRAINED:
     add r4, r4, r12                      # r4 = deadline
 NOC_RX_SEND:
     sendflit r5, r10                     # 1. REQUEST
-NOC_RX_WAIT:
-    nonblock r12, r6
-    bne r12, r14, NOC_RX_GOT, true
-    getclk r12
-    bgt r4, r12, NOC_RX_WAIT, true
-    beq r15, r15, NOC_RX_FAIL, true      # AI [113]: timeout, no CANCEL: a source that offers drops it after NOC_GO_TIMEOUT by itself; a
-                                         #   late reply left in mailbox 16 is skipped by the ray-send loop (bit 31 set)
-NOC_RX_GOT:
+NOC_RX_WAIT:                             # AI [182] (Alex): no timeout while my REQUEST is outstanding. It always gets exactly one reply:
+NOC_RX_GOT:                              #   OFFER / REFUSE / BUSY from the source's pipe-34 handler, or the router's NACK when pipe 34 is
+                                         #   full. ([113] gave up after NOC_RX_TIMEOUT, so a late OFFER could arrive after I had left.)
     block r12, r6
     srl r8, r12, 4                       # AI [113]: r8 = the source's streaming context (bits 4..7 of an OFFER, 0 in the others)
     and r8, r8, 0xF
@@ -2338,7 +2317,8 @@ NOC_RX_GOT:
     lw r11, NOC_MAGIC
     beq r12, r11, NOC_RX_GO, true        # 2. OFFER  (0xE0000001 | ctx << 4)
     add r11, r11, 1
-    beq r12, r11, NOC_RX_FAIL, true      # 2'. REFUSE (0xE0000002): the source left the node
+#AI[285]beq r12, r11, NOC_RX_FAIL, true      # 2'. REFUSE (0xE0000002): the source left the node
+    beq r12, r11, NOC_RX_FAIL, false  # AI [285] (Alex): hint true -> false (taken 0.2% of 958, Y36 6-18M)
     add r11, r11, 1
     beq r12, r11, NOC_RX_BUSY, true      # 2''. BUSY (0xE0000003): it is streaming to another clone
     add r11, r11, 1
@@ -2360,19 +2340,15 @@ NOC_RX_GO:
     add r12, r8, 16                      # AI [113]: GO goes to the source's response mailbox 16 + its streaming context, lane 0
     or r12, r7, r12
     sendflit r11, r12
-    getclk r4                            # AI [113]: the source streams only within NOC_GO_TIMEOUT of its OFFER, so a stream not started
-    lw r12, NOC_GO_TIMEOUT               #   2x that after my GO never will: fall back to DRAM instead of blocking forever.
-    add r4, r4, r12
-    add r4, r4, r12
-NOC_RX_FIRST:
-    nonblock r9, r14
-    bne r9, r14, NOC_RX_REGION, true
-    getclk r12
-    bgt r4, r12, NOC_RX_FIRST, true
-    beq r15, r15, NOC_RX_FAIL, true
+                                         # AI [182] (Alex): no timeout after GO. The source waits for my GO with no timeout and streams as
+                                         #   soon as it reads it, so the stream always comes. [113] waited 2 x NOC_GO_TIMEOUT for the first
+                                         #   word and then fell back to DRAM: in a slow mesh the stream was still on its way, landed in a
+                                         #   mailbox 0 nobody read, filled it and stalled the router (C8 / C10: ~200 MAILBOX FULL, all
+                                         #   mailbox 0, all from a core owning the same node; C10's cliff).
 NOC_RX_REGION:                           # stream: {SRAM addr, word count, words...}*, 0
     block r9, r14
-    beq r9, r14, NOC_RX_OK, true
+#AI[285]beq r9, r14, NOC_RX_OK, true
+    beq r9, r14, NOC_RX_OK, false  # AI [285] (Alex): hint true -> false (taken 11.1% of 15948, Y36 6-18M)
     block r10, r14
 NOC_RX_WORD:
     block r11, r14
@@ -2425,23 +2401,23 @@ NOC_GS_OFFER:
     sll r9, r9, 4
     or r9, r10, r9
     sendflit r9, r13                     # 2. OFFER
-    getclk r11
-    lw r9, NOC_GO_TIMEOUT
-    add r11, r11, r9                     # deadline for the clone's GO
+                                         # AI [182] (Alex): no deadline for the GO. The clone waits for this OFFER with no timeout and
+                                         #   answers it with GO at once ([113] dropped the OFFER after NOC_GO_TIMEOUT).
 NOC_GS_WAITGO:                           # AI [113]: GO/CANCEL arrive in my own response mailbox 16 + context; I also keep pipe 34 drained
     and r12, r15, 0xF                    #   (contexts switch only on yield/stall, so nobody else reads it while I spin) [102e]
     add r12, r12, 16
     nonblock r9, r12
-    bne r9, r14, NOC_GS_GOTGO, true
+#AI[285]bne r9, r14, NOC_GS_GOTGO, true
+    bne r9, r14, NOC_GS_GOTGO, false  # AI [285] (Alex): hint true -> false (taken 6.2% of 28738, Y36 6-18M)
     nonblock r9, r6
-    bne r9, r14, NOC_GS_GOTWORD, true
-    getclk r9
-    bgt r11, r9, NOC_GS_WAITGO, true
-    beq r15, r15, NOC_GS_RET, true       # no answer: the clone gave up, do not stream
+#AI[285]bne r9, r14, NOC_GS_GOTWORD, true
+    bne r9, r14, NOC_GS_GOTWORD, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 26966, Y36 6-18M)
+    beq r15, r15, NOC_GS_WAITGO, true    # AI [182]: keep waiting (BUSY to other requesters meanwhile)
 NOC_GS_GOTWORD:
     block r9, r6
     srl r12, r9, 31
-    bne r12, r14, NOC_GS_WAITGO, true    # AI [113]: stale bit-31 word on 34: drop
+#AI[285]bne r12, r14, NOC_GS_WAITGO, true    # AI [113]: stale bit-31 word on 34: drop
+    bne r12, r14, NOC_GS_WAITGO, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 1, Y36 6-18M)
     srl r12, r9, 17                      # another clone's REQUEST: answer BUSY right away
     sll r12, r12, 6
     or r12, r12, 16                      # AI [113]: to its response mailbox 16
@@ -2454,12 +2430,15 @@ NOC_GS_GOTGO:
     block r9, r12
     sll r12, r9, 3
     srl r12, r12, 3                      # id field
-    bne r12, r7, NOC_GS_WAITGO, true     # not my clone (stale): keep waiting
+#AI[285]bne r12, r7, NOC_GS_WAITGO, true     # not my clone (stale): keep waiting
+    bne r12, r7, NOC_GS_WAITGO, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 1772, Y36 6-18M)
     srl r12, r9, 29
     add r8, r14, 4
-    beq r12, r8, NOC_GS_RET, true        # 3'. CANCEL (0x80000000 | id)
+#AI[285]beq r12, r8, NOC_GS_RET, true        # 3'. CANCEL (0x80000000 | id)
+    beq r12, r8, NOC_GS_RET, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 1772, Y36 6-18M)
     add r8, r14, 6
-    bne r12, r8, NOC_GS_WAITGO, true     # not a GO either: keep waiting
+#AI[285]bne r12, r8, NOC_GS_WAITGO, true     # not a GO either: keep waiting
+    bne r12, r8, NOC_GS_WAITGO, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 1772, Y36 6-18M)
     sll r9, r7, 6                        # 3. GO (0xC0000000 | id): stream on the clone's pipe 0
 NOC_GS_OK:
     add r10, r14, ROOT_NODE_ADDRESS
@@ -2529,7 +2508,8 @@ NOC_SR_WORD:
 NOC_SR_POLL:
     block r8, r6
     srl r7, r8, 31
-    bne r7, r14, NOC_SR_WORD, true       # stale GO/CANCEL: drop
+#AI[285]bne r7, r14, NOC_SR_WORD, true       # stale GO/CANCEL: drop
+    bne r7, r14, NOC_SR_WORD, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 955, Y36 6-18M)
     srl r7, r8, 17
     sll r7, r7, 6
     or r7, r7, 16                        # AI [113]: BUSY to the clone's response mailbox 16
@@ -2609,7 +2589,8 @@ dfs_loop:
     # if (stack_top == DFS_STACK) goto dfs_done;
     and r14, r14, 0                          #r14 = 0
     add r11, r14, DFS_STACK                  #r11 = DFS_STACK address
-    beq r2, r11, dfs_done, true              #If stack_top == self.dfs_stack address, go to dfs_done
+#AI[285]beq r2, r11, dfs_done, true              #If stack_top == self.dfs_stack address, go to dfs_done
+    beq r2, r11, dfs_done, false  # AI [285] (Alex): hint true -> false (taken 0.3% of 734171, Y36 6-18M)
 
     add r2, r2, -16                         #stack_top -= 16;
     lw r4, r2, 0                             # dram_idx
@@ -2687,9 +2668,11 @@ SKIP_NON_BRANCH_IMPORT:
     srl r14, r14, 16                         # AI fix [99]: the immediate sign-extends to 0xFFFFFFFF, never equal to the lhu parent_ptr 0xFFFF,
                                              #   so the root was "patched" through patch_left = 0: SRAM word 0 (reboot entry) = 16704. The next
                                              #   reboot of that core hit an invalid opcode (run 67 crash; run 68 BOOT_CLOBBER at this sh).
-    beq r5, r14, SKIP_PATCH, true
+#AI[285]beq r5, r14, SKIP_PATCH, true
+    beq r5, r14, SKIP_PATCH, false  # AI [285] (Alex): hint true -> false (taken 0.3% of 732069, Y36 6-18M)
     and r14, r14, 0
-    bne r8, r14, PATCH_RIGHT_CHILD, true
+#AI[285]bne r8, r14, PATCH_RIGHT_CHILD, true
+    bne r8, r14, PATCH_RIGHT_CHILD, false  # AI [285] (Alex): hint true -> false (taken 50.0% of 729966, Y36 6-18M)
     sh r13, r6, 0                            # *patch_left = node
     beq r15, r15, SKIP_PATCH, true
 PATCH_RIGHT_CHILD:
@@ -2697,18 +2680,28 @@ PATCH_RIGHT_CHILD:
 SKIP_PATCH:
     lbu r10, r13, 30        #load is_right
     and r14, r14, 0         #r14 = 0
-    bne r14, r14, dfs_loop, false       # AI fix: never taken. Was `bne r10, r14` (is_right != 0 -> dfs_loop): right children were never
+#AI[232] bne r14, r14, dfs_loop, false       # AI fix: never taken. Was `bne r10, r14` (is_right != 0 -> dfs_loop): right children were never   AI [232] (Alex): never taken / no-op, removed
                                         #   recursed, so the leaf missed half of the branch treelet and, when its own root is a right child,
                                         #   never set ROOT_NODE_ADDRESS (rays then started at SRAM 0). Full treelet + own subtree fits (worst 32700/32768 B).
+    and r3, r3, 0                  # AI [288] (Alex): r3 = 1 if this node's queue is mine: low 32 bits AND high bits (+40) equal (as
+    lw r10, r13, 36                #   branch [288]: queue addresses are 33 bits, stacks 1/3, 5/7, 0/2, 4/6 share the low 32).
+    bne r10, r11, LEAF_DFS_MINE_DONE, true   #   r1 and r3 are free in this loop.
+    lhu r10, r13, 40
+    lw r1, RAY_QUEUE_HIGH
+    bne r10, r1, LEAF_DFS_MINE_DONE, false
+    add r3, r3, 1
+LEAF_DFS_MINE_DONE:
     lw r10, r13, 36                #r10 == queue_low_bit_addr   
-    bne r10, r11, CHECK_RECURSE, true
+#AI[288]    bne r10, r11, CHECK_RECURSE, true
+    beq r3, r14, CHECK_RECURSE, true   # AI [288]: not mine (33-bit match); r14 = 0 here
     sw r13, ROOT_NODE_ADDRESS          # store the SRAM node pointer
     #lw r10, r13, 44                    # node_id was just copied to SRAM at offset 44
     #sw r10, ROOT_NODE_ID 
     #sw r13, ROOT_NODE_ID
 CHECK_RECURSE:
     lw r14, BRANCH_START_OF_GEO
-    beq r13, r14, DO_RECURSE, true
+#AI[285]beq r13, r14, DO_RECURSE, true
+    beq r13, r14, DO_RECURSE, false  # AI [285] (Alex): hint true -> false (taken 0.3% of 732070, Y36 6-18M)
     # recurse if owner == 0xFFFF || owner == self->core_id
     lbu r10, r13, 31
     and r14, r14, 0
@@ -2717,12 +2710,12 @@ CHECK_RECURSE:
     lw r10, r13, 36
     beq r10, r14, DO_RECURSE, true
     and r14, r14, 0
-    beq r10, r11, SET_NODE_ID, true
+#AI[285]beq r10, r11, SET_NODE_ID, true
+#AI[288]    beq r10, r11, SET_NODE_ID, false  # AI [285] (Alex): hint true -> false (taken 2.0% of 106336, Y36 6-18M)
+    bne r3, r14, SET_NODE_ID, false   # AI [288]: mine (33-bit match); r14 = 0 here
     lw r10, FOUND_LEAF_CORE_INDEX_FOR_BRANCH
     and r14, r14, 0
     bne r14, r10, dfs_loop, false
-    add r10, r14, LEAF_CORE_INDEX_FOR_BRANCH
-    atomadd r15, r10, 1
     beq r15, r15, dfs_loop, true  
 
 #UNCONDITIONAL JUMP
@@ -2736,8 +2729,6 @@ SET_NODE_ID:
     add r10, r10, -48
     sw r10, ROOT_NODE_ADDRESS
 
-#START RYAN VALIDATE
-
 DO_RECURSE:
     # -- push right child first (so left is processed first) --
     and r14, r14, 0
@@ -2745,9 +2736,6 @@ DO_RECURSE:
     srl r11, r11, 8
     add r10, r11, 1                          #right index
     add r12, r9, 1                           # child_depth = depth + 1
-
-
-#END RYAN VALIDATE
 
     sw r10, r2, 0                            # right_idx
     sh r13, r2, 4                            # parent = node
@@ -2779,10 +2767,19 @@ dfs_done:
     # *(self.leaf_core_lookup_table + 256) = self->root_node;
     and r14, r14, 0
     lw r10, JUMP_TO_RAY_EAT_INTERRUPT
-    sw r10, 65408
-    sw r10, 65412
+#AI[295]sw r10, 65408
+    sw r10, 57216                        # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65408)
+#AI[295]sw r10, 65412
+    sw r10, 57220                        # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65412)
     lw r10, JUMP_TO_SWITCH_ROLES_INTERRUPT
-    sw r10, 65416
+#AI[295]sw r10, 65416
+    sw r10, 57224                        # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65416)
+    lw r10, JUMP_TO_RECRUIT_INTERRUPT    # AI [162]: pipe 35
+#AI[295]sw r10, 65420
+    sw r10, 57228                        # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65420)
+    lw r10, JUMP_TO_SLOT_UPD_36          # AI [184]: mailbox 36
+#AI[295]sw r10, 65424
+    sw r10, 57232                        # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65424)
     lw r10, NOC_CLONED                   # AI [102]: geometry already arrived over the NoC: skip the DRAM index/vertex copy
     bne r10, r14, vertex_copy_done, false
     # set_address_bits(self.node_array_high);
@@ -2832,7 +2829,6 @@ vertex_copy_done:
 
     # uint32_t is_odd_thread = self.thread_id & 1;
 
-
     # queue_ptr_address = self.local_ray_queue_head;
     add r1, r14, RAY_QUEUE_HEAD
 
@@ -2843,8 +2839,9 @@ vertex_copy_done:
     add r2, r14, 32
     add r1, r1, 12
 queue_loop_1:
-    beq r2, r14, queue_loop_1_done, true
-    sb r14, r1, 63
+#AI[285]beq r2, r14, queue_loop_1_done, true
+    beq r2, r14, queue_loop_1_done, false  # AI [285] (Alex): hint true -> false (taken 3.0% of 126524, Y36 6-18M)
+    sw r14, r1, 44   # AI [270]: slot state = 0 (free); was sb r14, r1, 63
     add r1, r1, 64
     add r2, r2, -1
     beq r15, r15, queue_loop_1, true
@@ -2853,37 +2850,33 @@ queue_loop_1_done:
     add r1, r14, RAY_QUEUE_HEAD          # AI fix [148]: zero the [124] `used` counter (RAY_QUEUE_HEAD + 2072) too. Only head/tail/count
     add r1, r1, 2072                     #   were cleared, and this SRAM is not downloaded, so a clone kept its old role's data there.
     sw r14, r1, 0
+    sw r14, DONE_POLL_CNT                # AI fix [170] (Alex): same as branch: not-downloaded per-core words that nothing wrote before
+    sw r14, CLONE_NEXT_REQ               #   their first read keep a previous role's data after a clone reboot (cooldowns that never
+    sw r14, REJ_LAST_TS                  #   expire, garbage counters). CLONE_WARMUP_DONE is meant to survive reboots and is left alone.
+    sw r14, REJ_CNT
+#AI[232] sw r14, PULLED_FROM_FULL_QUEUE_CNT   AI [232]: the counter is gone ([231] uses PULL_T1/PULL_T2)
 
     # *(self.local_queue_flushing) = 0;
     sw r14, LOCAL_QUEUE_FLUSHING
 
-    # *(self.tile_data_sram + 4) = 0;
-    add r1, r14, TILE_DATA_COUNT
-    sw r14, r1, 4
-    sw r14, r1, 0
-
-    # *(self.ray_send_pending_addr) = 0;
-    sw r14, RAY_SEND_PENDING_ADDR
-
-
     # *(self.core_handled->previously_idle) = 0;
     sw r14, PREVIOUSLY_IDLE
 
-    # *(self.core_handled->rays_processed) = 0;
-    sw r14, RAYS_PROCESSED
-
-    # *(self.core_handled->last_observed_cycle) = 0;
-    sw r14, LAST_OBSERVED_CYCLE
-
-    # *(self.ray_send_pending_addr) = 0;
-    sw r14, RAY_SEND_PENDING_ADDR
-
     # *(local_queue_flushing) = 0;
     sw r14, LOCAL_QUEUE_FLUSHING
-    lw r10, 65520                        # AI [61]: clone reboot? (flag from initialize_core) -> register as an owner now
+#AI[295]lw r10, 65520                        # AI [61]: clone reboot? (flag from initialize_core) -> register as an owner now
+    lw r10, 57328                        # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65520)
     and r14, r14, 0
-    beq r10, r14, CLONE_REG_DONE, true
-    sw r14, 65520
+    bne r10, r14, HOME_REC_DONE, false   # AI [293] (Alex): first boot: SRAM 65528 (unused interrupt-vector slot of pipe 62) = my home
+    lw r10, ROOT_NODE_ID                 #   queue q (a leaf node: bit 15 clear). Survives every later reboot (read by the [293]
+#AI[295]sw r10, 65528                        #   end-of-frame reboot).
+    sw r10, 57336                        # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65528)
+    and r10, r10, 0                      # r10 = 0 again: first boot
+HOME_REC_DONE:
+#AI[285]beq r10, r14, CLONE_REG_DONE, true
+    beq r10, r14, CLONE_REG_DONE, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 3834, Y36 6-18M)
+#AI[295]sw r14, 65520
+    sw r14, 57328                        # AI [295]: 56 KB SRAM: top-of-SRAM slot moved down 8192 (was 65520)
     getclk r10                           # AI [100]: minimum residency: a clone may not register as idle for CLONE_RESIDENCY cycles
     lw r11, CLONE_RESIDENCY              #   (reuses the warm-up gate, which the reboot reset to CLONE_WARMUP)
     add r10, r10, r11
@@ -2891,17 +2884,36 @@ queue_loop_1_done:
     lw r2, RAY_QUEUE_HIGH
     setmembits r2
     lw r3, RAY_QUEUE_LOW
-    add r4, r3, 12
-    atomadd_d r5, r4, 1                  # my ticket
-CLONE_REG_TICKET:
-    lw_d r6, r3, 16
-    bne r6, r5, CLONE_REG_TICKET, true
-    add r4, r3, 20
-    add r6, r14, -8192
-    atomadd_d r7, r4, r6                 # writer lock
-CLONE_REG_WRITER:
-    lw_d r7, r4, 0
-    bne r7, r6, CLONE_REG_WRITER, true
+#AI[244f]     add r4, r3, 12
+#AI[244f]     atomadd_d r5, r4, 1                  # my ticket
+#AI[244f] CLONE_REG_TICKET:
+#AI[244f]     lw_d r6, r3, 16
+#AI[244f] #AI[218]     bne r6, r5, CLONE_REG_TICKET, true
+#AI[244f]     beq r6, r5, CLONE_REG_TICKET_GOT, true   # AI [218] (Alex): 3 switchctx between ticket reads (was a bare lw_d/bne spin: X15 24M stack-4 reads per 1M cyc)
+#AI[244f]     switchctx
+#AI[244f]     switchctx
+#AI[244f]     switchctx
+#AI[244f]     beq r15, r15, CLONE_REG_TICKET, true
+#AI[244f] CLONE_REG_TICKET_GOT:
+#AI[244f]     add r4, r3, 20
+#AI[244f]     add r6, r14, -8192
+#AI[244f]     atomadd_d r7, r4, r6                 # writer lock
+#AI[244f] CLONE_REG_WRITER:
+#AI[244f]     lw_d r7, r4, 0
+#AI[244f]     bne r7, r6, CLONE_REG_WRITER, true
+CLONE_REG_JOIN:                          # AI [244f]: joins no longer queue on the owner-list ticket. Y11 2M: 3,153 recruits of node 6083
+    add r4, r3, 20                       #   sat in CLONE_REG_TICKET (ctx 0) for millions of cycles, unregistered and idle, because every
+    lw_d r7, r4, 0                       # AI [248] (Alex): fix A. Peek first: while a leaver holds the word (negative) a joiner backs
+#AI[285]bgt r14, r7, CLONE_REG_BACKOFF, true #   off WITHOUT touching it. Y13: ~2,500 joiners doing +1/-1 kept the word at -8192 + ~1,200,
+    bgt r14, r7, CLONE_REG_BACKOFF, false  # AI [285] (Alex): hint true -> false (taken 4.4% of 4017, Y36 6-18M)
+                                         #   so the leaver waiting for exactly -8192 never got it (6338 frozen from <4M to 10.8M, ~4,150 cores).
+    atomadd_d r7, r4, 1                  #   join and leave was serialized. A join now holds the lock word SHARED (+1, like the old readers);
+    blte r14, r7, CLONE_REG_IN, true     #   a leaver still takes the ticket and the exclusive -8192 and waits for joiners to drain, so the
+    atomadd_d r7, r4, -1                 #   leave swap never races a join. old < 0: a leaver holds it: back off and retry.
+CLONE_REG_BACKOFF:
+    jmp r13, RELAX                  # relax()
+    beq r15, r15, CLONE_REG_JOIN, true
+CLONE_REG_IN:
     add r4, r3, 24
     atomadd_d r7, r4, 1                  # old owner_count = my slot index
      sw r7, CLONE_MY_SLOT                 # remember where I registered (O(1) leave fast path)
@@ -2909,19 +2921,43 @@ CLONE_REG_WRITER:
     add r7, r7, r3
     srl r8, r15, 4
     sh_d r8, r7, 28                      # core_slots[index] = me
-    add r4, r3, 20
-    atomadd_d r7, r4, 8192               # release the writer lock
-    add r4, r3, 16
-    atomadd_d r7, r4, 1                  # now_serving++
-    lw r2, EMERGENCY_QUEUE_HIGH          # AI [95]: node occupied again: clear its emergency flag
+    lw r7, SLOT_IDX_HIGH                 # AI [267] (Alex): SLOT_IDX[me] = my index, while I still hold the lock word shared (a leaver
+    setmembits r7                        #   waits for joiners to drain, so nobody can swap me before this is written)
+    lw r7, SLOT_IDX_LOW
+    sll r4, r8, 2
+    add r7, r7, r4
+    lw r4, CLONE_MY_SLOT
+    sw_d r4, r7, 0
+    lw r7, RAY_QUEUE_HIGH
+    setmembits r7
+    lw r5, CLONE_MY_SLOT                 # AI [234] (Alex): old owner count. I am the first owner of an ownerless queue: its waiting
+#AI[285]bne r5, r14, CR_INF_DONE, true       #   rays were taken out of the in-flight count when they landed there (NO_OWNER): add them
+    bne r5, r14, CR_INF_DONE, false  # AI [285] (Alex): hint true -> false (taken 46.7% of 3834, Y36 6-18M)
+    lw_d r5, r3, 8                       #   back atomically, under the writer lock (r3 = my queue base, membits = my queue)
+#AI[285]blte r5, r14, CR_INF_DONE, true
+    blte r5, r14, CR_INF_DONE, false  # AI [285] (Alex): hint true -> false (taken 0.0% of 2045, Y36 6-18M)
+    lw r2, RAYS_IN_FLIGHT_HIGH
     setmembits r2
-    lw r3, ROOT_NODE_ID
-    sll r3, r3, 2
-    lw r4, EMERG_FLAG_LOW
-    add r4, r4, r3
+    lw r4, RAYS_IN_FLIGHT_LOW
+    atomadd_d r15, r4, r5
+    lw r2, RAY_QUEUE_HIGH
+    setmembits r2
+CR_INF_DONE:
+    lw r2, EMERGENCY_QUEUE_HIGH          # AI [95]: node occupied again: clear its emergency flag. AI [162]: under the writer lock
+    setmembits r2
+    lw r4, ROOT_NODE_ID
+    sll r4, r4, 2
+    lw r5, EMERG_FLAG_LOW
+    add r4, r4, r5
     sw_d r14, r4, 0
     lw r2, RAY_QUEUE_HIGH
     setmembits r2
+#AI[244f]     add r4, r3, 20
+#AI[244f]     atomadd_d r7, r4, 8192               # release the writer lock
+#AI[244f]     add r4, r3, 16
+#AI[244f]     atomadd_d r7, r4, 1                  # now_serving++
+    add r4, r3, 20
+    atomadd_d r7, r4, -1                 # AI [244f]: drop my shared hold (no ticket was taken, so now_serving stays)
 CLONE_REG_DONE:
     intena 32
     intena 34
@@ -2934,6 +2970,8 @@ CLONE_REG_DONE:
     xor r2, r2, 15                       #   workers spin without yielding (run 84 stall). Workers keep 32/33 as before.
     beq r2, r14, IRQ_CTX, false
     intdis 34                            # AI [115]: clone requests (34) are served by context 15 only (context 0 enabled it above)
+    intdis 35                            # AI [162]: recruit requests (35) are served by context 15 only
+    intena 36                            # AI [184] (Alex): core-list index updates (leaf: mailbox 36 only)
     and r14, r14, 0
     # ray_base = self.ray_array_base;
     add r1, r14, RAY_ARRAY
@@ -2946,229 +2984,63 @@ CLONE_REG_DONE:
     add r0, r1, r2
     lw r1, ROOT_NODE_ADDRESS
     # *(ray + 63) = 0;
-    add r1, r1, 0
+#AI[232] add r1, r1, 0   AI [232] (Alex): never taken / no-op, removed
     sb r14, r0, 63
 
     beq r15, r15, ray_done, true
-
-   
-# AI [64]: the routines below were replaced by CLONE_IDLE_HOOK / CLONE_REQUEST ([53]) and are commented out to free SRAM (unchanged text, prefixed '#AI[64] ')
-#AI[64] ADD_IDLE_CORE:
-#AI[64]     lw r3, IDLE_QUEUE_HIGH                  # r3 = self.idle_queue_address_high
-#AI[64]     setmembits r7, r3                       # set_address_bits(idle_queue_high), r7 = old membits (saved)  AI fix: operands were swapped
-#AI[64]     lw r4, IDLE_QUEUE_LOW                   # r4 = idle_queue_address_low (base of idle_core_queue_dram)
-#AI[64]     add r4, r4, 8                           # r4 = &idle_queue.count (skip head_relative + tail_relative)
-#AI[64]     atomadd_d r5, r4, 1                     # r5 = old_count = atomic_add_dram(&count, 1)
-#AI[64]     add r4, r4, -4                          # r4 = &idle_queue.tail_relative
-#AI[64]     atomadd_d r5, r4, 4                     # r5 = old_tail = atomic_add_dram(&tail_relative, 4)
-#AI[64]     add r4, r4, 16                           # r4 = &idle_queue.slots (skip tail_relative + count)
-#AI[64]     and r5, r5, 0x7FFF                      # r5 = slot_offset = old_tail & 0x7FFF (wrap within slots)
-#AI[64]     add r4, r4, r5                          # r4 = slot_addr = &slots + slot_offset
-#AI[64] IDLE_CORE_INSERT_SPINLOCK:
-#AI[64]     lhu_d r5, r4, 2                         # r5 = is_valid = load_dram_half(slot_addr + offsetof(is_valid))
-#AI[64]     bne r14, r5, IDLE_CORE_INSERT_SPINLOCK, false  # spin until is_valid == 0 (slot is free)
-#AI[64]     srl r5, r15, 4                          # r5 = self.core_id = r15 >> 4 (strip thread_id bits)
-#AI[64]     sh_d r5, r4, 0                          # store_dram_half(core_id, slot_addr + offsetof(core_id))
-#AI[64]     add r5, r14, 1                          # r5 = 1
-#AI[64]     sh_d r5, r4, 2                          # store_dram_half(1, slot_addr + offsetof(is_valid)) (mark ready)
-#AI[64]     jmp r15, r2                             # return
-
-#AI[64] SEARCH_FOR_IDLE_CORES: #There's no documentation of who uses this function
-#AI[64] #I am going to assume that r3 has a return address
-#AI[64]     and r14, r14, 0                     # r14 = 0 (zero register)
-#AI[64]     lw r5, IDLE_QUEUE_HIGH      # r5 = self.idle_queue_address_high
-#AI[64]     setmembits r15, r5                  # set_address_bits(idle_queue_high)  AI fix: was set to the DFS_STACK SRAM address
-#AI[64]     add r5, r14, DFS_STACK              # r5 = &DFS_STACK (dfs stack pointer)  AI fix: moved below setmembits
-#AI[64]     lw r6, IDLE_QUEUE_LOW       # r6 = current = self.idle_queue_address_low
-#AI[64]     or r8, r8, 0xFFFF                   # r8 = 0xFFFFFFFF (found_core_id sentinel = not found)
-#AI[64]     atomadd_d r9, r6, -1                # r9 = old_count = atomic_add_dram(current.count, -1)
-#AI[64]     add r4, r6, 0                       # r4 = current (base addr of leaf idle_core_queue_dram)
-#AI[64]     bgt r9, r14, CLAIM_SLOT, false      # if old_count > 0 goto CLAIM_SLOT (fast path: slot available)
-#AI[64]     atomadd_d r9, r6, 1                 # revert: atomic_add_dram(current.count, 1)
-#AI[64]     lw_d r7, r6, 12                     # r7 = current.parent_node_high (idle_core_queue_dram.parent_node_high)
-#AI[64]     lw_d r6, r6, 16                     # r6 = current.parent_node_low (idle_core_queue_dram.parent_node_low)
-#AI[64]     setmembits r7                       # set_address_bits(parent_node_high)
-#AI[64] ASCEND:
-#AI[64]     lh_d r9, r6, 24                     #r9 = is_left
-#AI[64]     lh_d r10, r6, 26                    #r10 = height
-#AI[64]     lw_d r11, r6, 0                     #r11 = parent_high
-#AI[64]     sw r11, SAVED_BRANCH_HIGH           # save parent_high before DFS_LOOP clobbers r11
-#AI[64]     lw_d r12, r6, 4                     #r12 = parent_low
-#AI[64]     sw r12, SAVED_BRANCH_LOW            # save parent_low before DFS_LOOP clobbers r12
-#AI[64]     or r13, r13, 0xFFFF                 # r13 = 0xFFFFFFFF (sentinel for null parent)
-#AI[64]     beq r11, r13, SEARCH_DONE, false    # if parent_high == 0xFFFFFFFF goto SEARCH_DONE (reached root)
-#AI[64]     setmembits r11                      # set_address_bits(parent_high)
-#AI[64] PUSH_SIBLING:
-#AI[64]     beq r14, r9, RIGHT_NODE, false      # if is_left == 0 goto RIGHT_NODE (we are right child, sibling is left)
-#AI[64]     lw_d r6, r12, 16                    # r6 = sibling_high = parent->right_high (we are left child)
-#AI[64]     lw_d r7, r12, 20                    # r7 = sibling_low = parent->right_low
-#AI[64]     beq r15, r15, SKIP_RIGHT_NODE, true # unconditional goto SKIP_RIGHT_NODE
-#AI[64] RIGHT_NODE:
-#AI[64]     lw_d r6, r12, 8                     # r6 = sibling_high = parent->left_high (we are right child)
-#AI[64]     lw_d r7, r12, 12                    # r7 = sibling_low = parent->left_low
-#AI[64] SKIP_RIGHT_NODE:
-#AI[64]     sw r6, r5, 0                        # dfs_stack[top].high = sibling_high
-#AI[64]     sw r7, r5, 4                        # dfs_stack[top].low = sibling_low
-#AI[64]     sh r10, r5, 8                       # dfs_stack[top].height = height (sibling same height as us)
-#AI[64]     add r5, r5, 12                      # dfs_top++ (advance stack pointer by sizeof(DFS_Entry))
-#AI[64] DFS_LOOP_CORE_SEARCH:
-#AI[64]     add r13, r14, DFS_STACK             # r13 = base address of DFS_STACK
-#AI[64]     beq r13, r5, SIBLING_EXHAUSTED, false # if stack empty (top == base) goto SIBLING_EXHAUSTED
-#AI[64]     add r5, r5, -12                     # dfs_top-- (pop stack)
-#AI[64]     lw r4, r5, 0                        # r4 = dfs_stack[top].high
-#AI[64]     setmembits r4                       # set_address_bits(dfs_node_high)
-#AI[64]     lw r4, r5, 4                        # r4 = dfs_node = dfs_stack[top].low
-#AI[64]     lhu r13, r5, 8                      # r13 = dfs_node_height = dfs_stack[top].height
-#AI[64]     beq r13, r14, TRY_DEQUEUE, true    # if dfs_node_height == 0 goto TRY_DEQUEUE (leaf node)
-#AI[64]     add r13, r13, -1                    # r13 = child_height = dfs_node_height - 1
-#AI[64]     lw_d r11, r4, 16                    # r11 = right_high = dfs_node->right_high
-#AI[64]     lw_d r12, r4, 20                    # r12 = right_low = dfs_node->right_low
-#AI[64]     sw r11, r5, 0                       # dfs_stack[top].high = right_high (push right child)
-#AI[64]     sw r12, r5, 4                       # dfs_stack[top].low = right_low
-#AI[64]     sh r13, r5, 8                       # dfs_stack[top].height = child_height
-#AI[64]     add r5, r5, 12                      # dfs_top++
-#AI[64]     lw_d r11, r4, 8                     # r11 = left_high = dfs_node->left_high
-#AI[64]     lw_d r12, r4, 12                    # r12 = left_low = dfs_node->left_low
-#AI[64]     sw r11, r5, 0                       # dfs_stack[top].high = left_high (push left child, visited first)
-#AI[64]     sw r12, r5, 4                       # dfs_stack[top].low = left_low
-#AI[64]     sh r13, r5, 8                       # dfs_stack[top].height = child_height
-#AI[64]     add r5, r5, 12                      # dfs_top++
-#AI[64]     beq r15, r15, DFS_LOOP_CORE_SEARCH, true       # unconditional goto DFS_LOOP
-#AI[64] TRY_DEQUEUE:
-#AI[64]     add r4, r4, 8                       # r4 = count_addr = dfs_node + offsetof(idle_core_queue_dram, count)
-#AI[64]     atomadd_d r9, r4, -1               # r9 = old_count = atomic_add_dram(count_addr, -1)
-#AI[64]     bgt r9, r14, CLAIM_SLOT, false     # if old_count > 0 goto CLAIM_SLOT (successfully claimed a slot)
-#AI[64]     atomadd_d r9, r4, 1                # revert: atomic_add_dram(count_addr, 1)
-#AI[64]     beq r15, r15, DFS_LOOP_CORE_SEARCH, true       # unconditional goto DFS_LOOP (try next node)
-#AI[64] CLAIM_SLOT:
-#AI[64]     add r4, r4, -8                      # r4 = dfs_node base (head_relative is at offset 0)
-#AI[64]     atomadd_d r9, r4, 4                # r9 = old_head = atomic_add_dram(head_relative, 4)
-#AI[64]     and r9, r9, 0x7FFF                 # r9 = head_relative & 0x7FFF (wrap within 8192 slots * 4 bytes)
-#AI[64]     add r4, r4, r9                      # r4 = dfs_node + head_relative
-#AI[64]     add r4, r4, 20                      # r4 = slot_addr = dfs_node + offsetof(slots) + head_relative
-#AI[64] SPINLOCK_VALID:
-#AI[64]     lhu_d r9, r4, 2                     # r9 = is_valid = load_dram_half(slot_addr + offsetof(is_valid))
-#AI[64]     beq r9, r14, SPINLOCK_VALID, false # spin until is_valid != 0 (enqueuer hasn't written yet)
-#AI[64]     lhu_d r8, r4, 0                     # r8 = found_core_id = load_dram_half(slot_addr + offsetof(core_id))
-#AI[64]     sh_d r14, r4, 2                     # store_dram_half(0, slot_addr + offsetof(is_valid)) (clear slot)
-#AI[64]     beq r15, r15, SEARCH_DONE, true    # unconditional goto SEARCH_DONE
-#AI[64] SIBLING_EXHAUSTED:
-#AI[64]     lw r11, SAVED_BRANCH_HIGH           # r11 = saved parent_high
-#AI[64]     setmembits r11                      # set_address_bits(parent_high)
-#AI[64]     lw r6, SAVED_BRANCH_LOW            # r6 = current = saved parent_low (ascend to parent)
-#AI[64]     beq r15, r15, ASCEND, true         # unconditional goto ASCEND
-#AI[64] SEARCH_DONE:
-#AI[64]     or r9, r9, 0xFFFF                   # r9 = 0xFFFFFFFF (sentinel value for comparison)
-#AI[64]     beq r9, r8, ray_done, false        # if found_core_id == 0xFFFFFFFF (not found) goto RAY_DONE
-#AI[64]     sendflit r15, r8, 34               # send_flit(self.thread_id, found_core_id, 34) (probe message)
-#AI[64]     and r9, r15, 0xF                   # r9 = self.thread_id = r15 & 0xF
-#AI[64]     add r9, r9, 16                     # r9 = 16 + self.thread_id (receive channel)
-#AI[64]     block r9, r9                        # r9 = will_accept_change = blocking_recv(16 + self.thread_id)
-#AI[64]     srl r11, r9, 24                     # r11 = will_accept_change >> 24 (response code)
-#AI[64]     add r10, r14, 14                    # r10 = REJECT_CHANGE = 14
-#AI[64]     beq r11, r10, ray_done, false      # if response == REJECT_CHANGE goto RAY_DONE
-#AI[64]     add r10, r14, 1                     # r10 = 1
-#AI[64]     sendflit r10, r8, 0                # send_flit(1, found_core_id, 0) (acknowledge transfer)
-#AI[64]     and r11, r9, 1                      # r11 = will_accept_change & 1 (target core type: 0=leaf, 1=branch)
-#AI[64]     lw r12, IS_BRANCH_CORE             # r12 = self.is_branch_core
-#AI[64]     beq r11, r12, TRANSFER_GEO, false  # if target type == self type, skip code transfer
-#AI[64]     lw r12, BRANCH_START_OF_CODE       # r12 = branch_start_of_code
-#AI[64]     lw r5, BRANCH_NUM_INSTRUCTION_BYTES # r5 = num instruction bytes
-#AI[64]     add r5, r12, r5                     # r5 = end address of code region
-#AI[64] TRANSFER_BRANCH_CODE_LOOP:
-#AI[64]     lw r6, r12, 0                       # r6 = instruction_to_send = *(branch_start_of_code + i)
-#AI[64]     sendflit r6, r8, 0                  # send_flit(instruction_to_send, found_core_id, 0)
-#AI[64]     add r12, r12, 4                     # i += 4
-#AI[64]     bne r5, r12, TRANSFER_BRANCH_CODE_LOOP, true # loop until end of code region
-#AI[64] TRANSFER_GEO:
-#AI[64]     lw r12, BRANCH_START_OF_GEO        # r12 = branch_start_of_geometry
-#AI[64]     lw r5, BRANCH_SIZE_OF_GEO          # r5 = size_of_geo in bytes
-#AI[64]     add r5, r12, r5                     # r5 = end address of geometry region
-#AI[64] TRANSFER_BRANCH_GEO_LOOP:
-#AI[64]     lw r6, r12, 0                       # r6 = word_to_transfer = *(branch_start_of_geometry + i)
-#AI[64]     sendflit r6, r8, 0                  # send_flit(word_to_transfer, found_core_id, 0)
-#AI[64]     add r12, r12, 4                     # i += 4
-#AI[64]     bne r5, r12, TRANSFER_BRANCH_GEO_LOOP, true # loop until end of geometry region
-#AI[64]     beq r15, r15, ray_done, true       # unconditional goto RAY_DONE
-
-
 
 JUMP_TO_RAY_EAT_INTERRUPT:
 jmp r15, EAT_RAY_INTERRUPT
 JUMP_TO_SWITCH_ROLES_INTERRUPT:
 jmp r15, NOC_GEO_SEND_INTERRUPT  # AI [102]
-LEAF_START_OF_GEO:
-.data 1234
-leaf_start_of_code:
-.data 44
-BRANCH_LOCAL_LEAF_INDEX:
-.data -1
-NODE_ID_TABLE_HIGH:            
-.data 0
-NODE_ID_TABLE_LOW:              
-.data 63070000
-EMERGENCY_QUEUE_SWITCHED_NODE: 
-.data -1
-LEAF_CORE_INDEX_FOR_BRANCH: 
-.data -1
+JUMP_TO_RECRUIT_INTERRUPT:               # AI [162]
+jmp r15, RECRUIT_INTERRUPT
+JUMP_TO_SLOT_UPD_36:                     # AI [184]
+jmp r15, SLOT_UPD_INTERRUPT_36
 FOUND_LEAF_CORE_INDEX_FOR_BRANCH:
 .data 0
 SRAM_NODE_ALLOC_PTR:     
 .data 0
 NODE_ARRAY_TOP:         
 .data 17152                  # AI [102]: was 16128 (64KB SRAM; room for the NoC clone routines)
-BRANCH_START_OF_CODE:    
-.data 44
-BRANCH_NUM_INSTRUCTION_BYTES: 
-.data 9000 #17284
 BRANCH_START_OF_GEO:     
 .data 17152                  # AI fix [102]: must equal NODE_ARRAY_TOP (the leaf DFS always recurses the node at this address)
-BRANCH_SIZE_OF_GEO:      
-.data 32768
-BRANCH_IDLE_THRESHOLD:    # TODO chenge this value
-.data 1000000
-IDLE_WINDOW:             
-.data 50000                               # AI [59]: was 100000 (only the clone hook uses it now)
 EAT_RAY_MASK:            
 .data 0x0001FFFF
-HALF:                    
-.data 0x3F000000
 TWO:                     
 .data 0x40000000
 NEG_MAX:                 
 .data 0x80000000
-ONE_POINT_FIVE:          
-.data 0x3FC00000
-RANDOM_FLOAT_AND_MASK:    
-.data 0x3FFFFFFF
-RANDOM_TABLE_MASK:       
-.data 0x0003FFF0
-MAX_RAYS_IN_RAY_POOL:    
-.data 260000
 ONE:                    
+.data 0x3F800000
+HALF:                                    # AI [205]: for INV_SQRT
+.data 0x3F000000
+ONE_POINT_FIVE:                          # AI [205]: for INV_SQRT
+.data 0x3FC00000
+LIGHT_INTENSITY:                         # AI [205] (Alex): CUDA lights.txt intensity (not in the repo: 1.0 assumed); scales every light
 .data 0x3F800000
 MAX_RAYS:              
 .data 58982400
+REBOOT_AT:                               # AI [293] (Alex): end-of-frame reboot threshold = MAX_RAYS - 5000 (RAYS_COMPLETED units)
+.data 58977400
+NUM_PIXELS:                              # AI [163]: 2560 * 1440
+.data 3686400
+FP_COLOR_MAX:                            # AI [163]: largest float below 2.0 (final-pass clamp)
+.data 0x3FFFFFFF
 EPSILON:                
 .data 0x38D1B717
-NEG_ONE:                
-.data 0xBF800000
-INFINITY:               
-.data 0x7F800000
-SPAWNED_RAY_POOL_MASK:  
-.data 0x007FFFFF
 EMERGENCY_QUEUE_HIGH: 
 .data 0
 EMERGENCY_QUEUE_LOW: 
 .data 62000000
-SPAWNED_RAY_POOL_HIGH: 
-.data 0
-SPAWNED_RAY_POOL_LOW: 
-.data 2250000000
+SLOT_IDX_HIGH:                           # AI [267] (Alex): SLOT_IDX[core] table: u32 per core, stack 4 at 1_540_000_000
+.data 2
+SLOT_IDX_LOW:
+.data 1540000000
 TILE_QUEUE_HIGH: 
-.data 0
+.data 3                                  # AI [161] (Alex): tile queue on stack 6 (was stack 0, low 62000000)
 TILE_QUEUE_LOW: 
-.data 62000000
+.data 1500000000                         # AI [161]
 RAY_RESULT_HIGH: 
 .data 0
 RAY_RESULT_LOW: 
@@ -3181,14 +3053,6 @@ NODE_ARRAY_HIGH:
 .data 0
 NODE_ARRAY_LOW: 
 .data 2147483648
-TRIANGLE_ARRAY_HIGH: 
-.data 0
-TRIANGLE_ARRAY_LOW: 
-.data 100000000
-INT_TO_FLOAT_TABLE_HIGH: 
-.data 0
-INT_TO_FLOAT_TABLE_LOW: 
-.data 2000100000                # AI [152]: per-stack copy (was 150000 on stack 0); bit 31 set at boot
 DIV_TABLE_HIGH: 
 .data 0
 DIV_TABLE_LOW: 
@@ -3197,26 +3061,76 @@ INV_SQRT_TABLE_HIGH:
 .data 0
 INV_SQRT_TABLE_LOW: 
 .data 2000000000                # AI [152]: per-stack copy (was 100000 on stack 0); bit 31 set at boot
-IDLE_QUEUE_HIGH: #CALCULATED AT RUNTIME!!!!!! TODO
-.data 0
-CLONE_REQ_TABLE_LOW:                     # AI [53]
-.data 2500100000
-CLONE_IDLE_MAX_RAYS:
-.data 3          # AI [138] (Alex): 3 consecutive IDLE_WINDOW checks (~150K cycles) before joining the pool ([136]: 10; originally 2)
-CLONE_IDLE_STREAK:                       # AI [59]: consecutive idle checks so far
-.data 0
-CLONE_DRAIN_LIMIT:                       # AI [63]
-.data 2048
 CLONE_WARMUP:                            # AI [84]: cycles before any core may register as idle
 .data 400000
+NACK_NO_IDLE:                            # AI [192] (Alex): after sending a recruit NACK, no idle registration for this many cycles
+.data 300000   # AI [242] (Alex): no idle registration for 300K (was 500K) after sending a recruit NACK
+NACK_TIMEOUT:                            # AI [193] (Alex): drain give-up / untaken recruit target -> NACK after this many cycles (was IDLE_WINDOW 50K)
+.data 150000   # AI [239] (Alex): drain/flush and untaken-recruit-target timeout 50K -> 150K
 EMERG_MIN_RAYS:                          # AI [95]: an ownerless queue goes on the emergency queue above this many rays
-.data 0
+.data 127                                # AI [162] (Alex): an ownerless queue goes on the emergency queue once it holds >= 128 rays (half full); smaller ones wait for the sweep
 EMERG_FLAG_LOW:                          # AI [95]: per-queue on-emergency-queue flags, stack 0, + q*4
 .data 63500000
 EMERG_TEMPLATE_LOW:                      # AI [95]: per-queue boot template {q, is_branch<<31 | node}, stack 0, + q*8 (main.rs)
 .data 63600000
-CLONE_EMERG:                             # AI [95]: claimed emergency target, (0x80000000 | q) + 1
+CLONE_TGT:                               # AI [162]: clone target. bit 30 | requester core*16+ctx = recruit request (context 15),
+.data 0                                  #   bit 29 | q = emergency node in hand, bit 28 = emergency queue (pop only once the switch is certain)
+PARKED:                                  # AI [286] (Alex): 1 = parked in the idle reserve (downloaded: 0 after a reboot)
 .data 0
+CLONE_TGT_TIME:                          # AI [162]: cycle a recruit target was set (context 15 NACKs it after IDLE_WINDOW if context 0 never takes it)
+.data 0
+CLONE_TAKEN:                             # AI [162]: context 0 (take) vs context 15 (timeout): old value 0 wins
+.data 0
+CLONE_BUSY:                              # AI [162]: the clone slot: old value 0 wins (context 15 recruit, context 0 emergency); the holder writes 0
+.data 0
+REQ_ACTIVE:                              # AI [162]: a context of this core is recruiting (blocks for the reply); no switching meanwhile
+.data 0
+NL_NEXT:                                 # AI [198]: next sample cycle (per core; downloaded, so a clone boot resets the controller)
+.data 0
+NL_WANT_REQ:                             # AI [198]: context 15 decided to ask for help; the next worker in ray_done sends it
+.data 0
+PUSH_WAIT:                               # AI [244] (Alex): contexts of this core inside a DRAM queue push (ticket taken, not yet published)
+.data 0
+POLL_EMPTY_TS:                           # AI [258] (Alex): cycle of this core's last empty DRAM queue poll (downloaded: 0 at boot)
+.data 0
+POLL_WIN:                                # AI [258]: current empty-poll back-off window (0, 64, 128, ... 1024)
+.data 0
+PULL_T1:                                 # AI [231] (Alex, Y1): time of the full pull two before the last one (0 = none)
+.data 0
+PULL_T2:                                 # AI [231]: time of the last full pull
+.data 0
+FWD_CNT:                                 # AI [231]: forward requests received this decision window (EAT_RAY interrupts)
+.data 0
+Y1_PULL_WIN:                             # AI [231]: 3 full pulls within this many cycles = busy
+.data 50000
+Y1_REJ_WIN:                              # AI [231]: 3 rejects within this many cycles = busy
+.data 75000
+NL_SAMPLE_INT:                           # AI [198] (Alex): cycles between samples
+.data 50000          # AI [231] (Alex, Y1): one decision per 50K window (was 16384 x NL_DECIDE_N 4)
+BR_CNT_LOW:                              # AI [198b]: the chip-wide branch-core counter (stack 0), as in the branch firmware
+.data 1700000000
+EMERG_POLL_NEXT:                         # AI [162]: next cycle a registered idle core looks at the emergency queue
+.data 0
+EMERG_POLL_WINDOW:                       # AI [162]
+.data 5000
+LSW_NEXT:                                # AI [211]: next cycle of this core's leaf-sweep look
+.data 0
+LSW_WINDOW:                              # AI [211]: cycles between leaf-sweep looks
+.data 20000
+LSW_STREAK:                              # AI [211]: consecutive looks with my queue empty and no ray held
+.data 0
+LSW_MIN:                                 # AI [211]: looks needed before a core leaves its node (10 x 20K = 200K cycles empty)
+.data 10
+LSW_CURSOR_LOW:                          # AI [211]: stack 0 {cursor, node count}, shared with the branch sweep (SWEEP_CURSOR_LOW)
+.data 62040000
+LSW_NODE_TABLE_LOW:                      # AI [211]: stack 0 node table: queue (high, low) per node (branch NODE_ID_TABLE_LOW)
+.data 63070000
+RECRUIT_ACK:                             # AI [162]: recruit reply on the requester's 16 + ctx; NACK = ACK + 1
+.data 0xE0000011
+RECRUIT_NACK:
+.data 0xE0000012
+IDLE_TREE_BASE:                          # AI [162]: idle-tree leaf queue q: stack (q bits) offset 1.6 GB + q * 8 KB: head(0) tail(4) count(8), slots {u16 core, u16 valid} from +20
+.data 1600000000
 CLONE_MY_SLOT:                        # cached core_slots index of this core (O(1) leave fast path)
 .data 65535                               # AI [125]: 65535 = unknown (positive, so the index < owner_count check rejects it)
 LEAF_GEO_END:                            # AI [102]
@@ -3227,42 +3141,32 @@ NOC_GS_BUSY:                             # AI [102b]: a context of this core is 
 .data 0
 NOC_MAGIC:                               # AI [102d]: handshake reply OFFER; +1 = REFUSE, +2 = BUSY (tag 0xE...)
 .data 0xE0000001
-NOC_GS_REPLY:                            # AI [102d]: GO/CANCEL word handed from the pipe-34 handler to the streaming context
-.data 0
 NOC_RX_TIMEOUT:                          # AI [102]: cycles a NoC clone waits for its source's offer before downloading from DRAM
 .data 100000
-NOC_GO_TIMEOUT:                          # AI [102c]: cycles a source waits for the clone's GO after offering (GO comes back within a few hundred)
-.data 20000
 CLONE_SRC_LOW:                           # AI [102]: per-core NoC clone source (core + 1), stack 0, + core*4
 .data 64000000
-CLONE_REQ_CD_LOW:                        # AI [100]: per-node clone request cooldown table, stack 0, + q*8
-.data 63800000
+POSTED_LOW:                              # AI [278] (Alex): POSTED[core] table, stack 0, + core*4: 1 while the core has an entry on a busy ring
+.data 63800000                           #   (the old per-node CLONE_REQ_CD table space, unused since [244])
 CLONE_REQ_COOLDOWN:                      # AI [100]: cycles between clone requests from one node (run 70: 100000 starved hot nodes)
-.data 200000          # AI [137] (Alex): per core now, so a node with N owners asks ~N times per cooldown (growth ~exponential); was 10000 per node
+.data 50000          # AI [231] (Alex, Y1): per-core cooldown 50K (was 200K), so the 50K / 75K busy rules can repeat
 CLONE_RESIDENCY:                         # AI [100]: cycles after a clone reboot before the core may register as idle
 .data 500000          # AI [136]: was 300000 (memory model: slower ops; fewer join/leave cycles)
 CLONE_MIN_OWNERS:                        # AI [72]+[95]: minimum owners a leaf keeps when a core donates itself (0: leaves may empty)
 .data 0
-CLONE_BUSY_PULLS:
-.data -1          # AI [139] (Alex): off (unsigned compare never exceeds); busy = NoC rejects now. Was 8
-IDLE_QUEUE_LOW: 
-.data 2500000000
-RANDOM_TABLE_HIGH: 
-.data 0
-RANDOM_TABLE_LOW: 
-.data 0x3938704
+RAYS_IN_FLIGHT_HIGH:                     # AI [163] (Alex): rays in flight, stack 2 (as branch)
+.data 1
+RAYS_IN_FLIGHT_LOW:
+.data 50000016
 RAYS_COMPLETED_HIGH: 
-.data 0
+.data 3                                  # AI [161] (Alex): RAYS_COMPLETED on stack 7 (was stack 0, low 168000000)
 RAYS_COMPLETED_LOW: 
-.data 168000000
+.data 3647483648                         # AI [161]: bit 31 + 1_500_000_000
 PIXEL_DONE_HIGH:
 .data 0
 PIXEL_DONE_LOW:
 .data 168000004             # DO NOT INCLUDE LINES BELOW THIS AS PULLED FROM DRAM
 RAY_ARRAY: 
 .data(256) 0
-LEAF_CORE_LOOKUP_TABLE: 
-.data(64) 0
 RAY_QUEUE_HEAD: 
 .data 0
 RAY_QUEUE_TAIL: 
@@ -3270,46 +3174,15 @@ RAY_QUEUE_TAIL:
 RAY_QUEUE_CNT: 
 .data 0
 RAY_QUEUE_ENTRIES: 
-.data(1024) 0
+.data(516) 0                             # AI [162]: was 1024 words. The ring uses 16 slots (1024 bytes) plus `used` at RAY_QUEUE_HEAD + 2072; 516 words still cover it. Frees 2 KB for code.
 DFS_STACK: 
 .data(256) 0
 RAY_TRIANGLE_REG_SPILL: 
 .data(256) 0
 PREVIOUSLY_IDLE: 
 .data 0
-RAYS_PROCESSED: 
-.data 0
-LAST_OBSERVED_CYCLE: 
-.data 0
-RAY_SEND_PENDING: 
-.data 0
-PULLED_FROM_FULL_QUEUE_CNT: 
-.data 0
-TILE_DATA_COUNT: 
-.data 0 #count
-TILE_IS_ACTIVE: 
-.data 0 
-TILE_INTER_INDEX: 
-.data 0 #tile_x_index/tile_y_index
-TILE_CUR_RAY_SPAWNED:
-.data 0 #cur_ray_spawned_from_tile[16] in bytes
-.data 0 
-.data 0 
-.data 0
-RAYS_SPAWNED_FROM_TILE: 
-.data 0 #rays_spawned_from_tile
-RAYS_FORWARDED_OUT_FROM_TILE: 
-.data 0 #rays_forwarded_out_from_tile
-FLOAT_TO_BYTE_RGB_TABLE: 
-.data(128) 0
-RAY_SEND_PENDING_ADDR:  
-.data 0
 LOCAL_QUEUE_FLUSHING:   
 .data 0
-SAVED_BRANCH_HIGH:       
-.data -1
-SAVED_BRANCH_LOW:        
-.data -1
 VERTEX_ARRAY_BASE:       
 .data 0
 INDEX_ARRAY_BASE:        
