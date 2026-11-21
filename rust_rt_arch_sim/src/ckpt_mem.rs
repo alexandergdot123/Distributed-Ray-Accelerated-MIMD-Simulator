@@ -125,6 +125,12 @@ impl MemSystem {
         r.f("bw_ring", |p| { p.vu32(&self.bw_ring); });
         r.f("bw_cleared", |p| { p.u64(self.bw_cleared); });
         r.f("local_q", |p| { p.u64(self.local_q.len() as u64); for q in self.local_q.iter() { req_save(q, p); } });
+        r.f("far_q", |p| { // AI [361]: the cache arbiter
+            p.u64(self.far_q.len() as u64);
+            for q in self.far_q.iter() { p.u64(q.len() as u64); for (s, x) in q.iter() { p.u64(*s); req_save(x, p); } }
+            p.u64(self.far_seq).u64(self.arb_rr as u64).u64(self.credit.len() as u64);
+            for c in self.credit.iter() { p.f64(*c); }
+        });
         r.f("rep_local", |p| heap_save(&self.rep_local, p));
         r.f("rep_far", |p| heap_save(&self.rep_far, p));
         r.f("rep_store", |p| {
@@ -223,6 +229,14 @@ impl MemSystem {
         if ring_ok { r.g("bw_ring", |c| self.bw_ring = c.vu32()); }
         r.g("bw_cleared", |c| self.bw_cleared = c.u64());
         r.g("local_q", |c| { let n = c.u64() as usize; self.local_q = (0..n).map(|_| req_load(c)).collect(); });
+        r.g("far_q", |c| { // AI [361]; absent in older checkpoints (their far requests are all in inq)
+            let n = c.u64() as usize;
+            self.far_q = (0..n).map(|_| { let m = c.u64() as usize; (0..m).map(|_| { let s = c.u64(); (s, req_load(c)) }).collect() }).collect();
+            self.far_seq = c.u64();
+            self.arb_rr = c.u64() as usize;
+            let k = c.u64() as usize;
+            self.credit = (0..k).map(|_| c.f64()).collect();
+        });
         r.g("rep_local", |c| self.rep_local = heap_load(c));
         r.g("rep_far", |c| self.rep_far = heap_load(c));
         r.g("rep_in", |c| rep_in = heap_load(c));

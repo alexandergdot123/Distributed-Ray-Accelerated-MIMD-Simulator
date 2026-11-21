@@ -7,7 +7,11 @@
 //!     inj      injection port: this stack's far requests (in issue order) or far replies (in completion order) enter the router
 //!     out[nb]  one output link per neighbour stack (every other stack when DRAEM_STACK_TOPO = all, i.e. direct pair links)
 //!     ej       ejection port: messages for this stack leave the router (requests to the cache's input queue, replies to the cores)
-//!   and every port has one input queue per source: per upstream stack and VC, plus this stack's own injection. Each cycle a port
+//!   AI [360] (Alex: "we are pretending here that the bottleneck is wires, not routing"): only the output links, the wires between
+//!   stacks, have a bandwidth cap. inj and ej are uncapped: everything this stack's wires deliver reaches its memory side, and its
+//!   own traffic is limited only by the wires it leaves on (was: inj and ej each capped at one link's rate, so a stack with 2-5
+//!   incoming wires could only take in one wire's worth).
+//!   Every port has one input queue per source: per upstream stack and VC, plus this stack's own injection. Each cycle a port
 //!   serves its inputs round-robin (a served input goes to the back of the rotation) while its window has room. So an input with a
 //!   waiting message is served within (number of inputs) messages of that port, whatever the other inputs offer: in a -> b -> c,
 //!   b's own traffic gets at least half of b -> c however much a sends. A port's window always refills, so every message is
@@ -204,9 +208,9 @@ impl Net {
         let ring = topo().map_or(false, |t| t.ring); // AI [310]
         let slots: Vec<i64> = (0..2).map(|c| ring_slots(cfg, c)).collect();
         Net {
-            inj: (0..2).map(|c| NetPort::new(g(fr[c]), cfg.freq_ghz, cfg.bw_window, 1)).collect(),
+            inj: (0..2).map(|_| NetPort::new(0.0, cfg.freq_ghz, cfg.bw_window, 1)).collect(), // AI [360]: uncapped (only wires are)
             out: (0..2).map(|c| (0..nps).map(|_| NetPort::new(g(fr[c]), cfg.freq_ghz, cfg.bw_window, 2 * nps)).collect()).collect(),
-            ej: (0..2).map(|c| NetPort::new(g(fr[c]), cfg.freq_ghz, cfg.bw_window, 2 * nps)).collect(),
+            ej: (0..2).map(|_| NetPort::new(0.0, cfg.freq_ghz, cfg.bw_window, 2 * nps)).collect(), // AI [360]: uncapped
             tx: Vec::new(),
             ejected: Vec::new(),
             ring,

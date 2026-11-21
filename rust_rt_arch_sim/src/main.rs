@@ -463,7 +463,7 @@ fn service_far_dram_request(
         _ => memory::MemKind::Read,
     };
     let reply = response_load.map(|v| memory::Reply { origin_stack: request.origin_stack, core_id: request.core_id, register_index: request.register_index, value: v });
-    mem.submit_far(memory::MemReq { arrival: now, addr: modified_address, kind, reply }); // ejected from this stack's router this cycle
+    mem.submit_far(request.origin_stack, memory::MemReq { arrival: now, addr: modified_address, kind, reply }); // ejected from this stack's router this cycle (AI [361]: + origin, for the cache arbiter)
     (read as usize, written as usize)
 }
 

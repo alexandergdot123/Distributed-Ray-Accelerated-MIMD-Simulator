@@ -55,6 +55,10 @@ pub struct MemConfig {
     //     2 dual: two physical networks, one for requests and one for replies, each with the full stack_link_gbs.
     pub net_classes: u8,
     pub vnet_req_share: f64, // DRAEM_VNET_REQ_SHARE, default 0.5
+    // AI [361] (Alex): the cache's request arbiter (mod.rs arbitrate): each cycle this fraction of the cache's free accept slots
+    //   goes to this stack's own cores, the rest is split evenly between the other stacks with far requests waiting. A share
+    //   nobody uses goes to whoever still has requests.
+    pub home_share: f64, // DRAEM_HOME_SHARE, default 0.5
 }
 
 /// The configuration converted to core cycles.
@@ -114,6 +118,7 @@ impl MemConfig {
             reply_bytes: 8,
             net_classes: 1,
             vnet_req_share: 0.5,
+            home_share: 0.5, // AI [361]
         };
         let (kind, stacked) = match profile.strip_suffix("_stacked") {
             Some(k) => (k, true),
@@ -261,6 +266,7 @@ impl MemConfig {
                 o => panic!("Unknown DRAEM_NET_CLASSES '{}'. Use vnet or dual", o),
             };
         }
+        if let Some(v) = env_f("DRAEM_HOME_SHARE") { assert!((0.0..=1.0).contains(&v), "DRAEM_HOME_SHARE must be in [0, 1]"); c.home_share = v; } // AI [361]
         if let Some(v) = env_f("DRAEM_VNET_REQ_SHARE") { assert!(v > 0.0 && v < 1.0, "DRAEM_VNET_REQ_SHARE must be in (0, 1)"); c.vnet_req_share = v; }
         if let Ok(v) = std::env::var("DRAEM_PAGE") {
             c.page = match v.trim().to_lowercase().as_str() {
@@ -329,13 +335,15 @@ impl MemConfig {
             "MEMCFG profile {} freq {} GHz | cache {} sets x {} ways x {} B = {} KB/stack, hit {} ns = {} cyc, ports {}/cyc, mshrs {} | \
              DRAM {} ch x {} banks, row {} B, {} GB/s/ch, page {:?}, tCL {:.1} tCWL {:.1} tRCDrd {:.1} tRCDwr {:.1} tRP {:.1} tRAS {:.1} tWR {:.1} cyc, \
              burst {:.2} cyc/line, io round trip {} ns | DRAM BW cap {} GB/s = {} B per {} cyc | far link {} ns = {} cyc each way | \
-             core link cap {} GB/s, stack link cap {} GB/s per direction (0 = none), msgs: request {}+4 B, reply {} B | requests / replies on the stack links: {}",
+             core link cap {} GB/s, stack link cap {} GB/s per direction (0 = none), msgs: request {}+4 B, reply {} B | requests / replies on the stack links: {} | \
+             cache arbiter: home share {:.2}, the rest split between the far stacks with requests waiting",
             self.profile, self.freq_ghz, self.sets, self.ways, self.line, self.sets * self.ways * self.line / 1024, self.hit_ns, y.hit,
             self.ports, self.mshrs, self.channels, self.banks, self.row_bytes, self.channel_gbs, self.page, y.cl, y.cwl, y.rcd_rd, y.rcd_wr,
             y.rp, y.ras, y.wr, y.burst, self.io_ns, self.eff_bw(), y.bw_bytes, self.bw_window, self.far_ns, y.far,
             self.core_link_gbs, self.stack_link_gbs, self.req_hdr_bytes, self.reply_bytes,
             match self.net_classes { 1 => format!("vnet (one link, {:.0}% requests / {:.0}% replies)", self.vnet_req_share * 100.0, (1.0 - self.vnet_req_share) * 100.0), _ => "dual (separate request and reply networks, full bandwidth each)".to_string() }
-                + &(if topo().map_or(false, |t| t.ring) { format!(", per-cycle round-robin router ports (fair per input), ring links: 2 dateline VCs x {} / {} slots (requests / replies), unbounded entry", ring_slots(self, 0), ring_slots(self, 1)) } else { ", per-cycle round-robin router ports (fair per input), unbounded buffers".to_string() })
+                + &(if topo().map_or(false, |t| t.ring) { format!(", per-cycle round-robin router ports (fair per input), ring links: 2 dateline VCs x {} / {} slots (requests / replies), unbounded entry", ring_slots(self, 0), ring_slots(self, 1)) } else { ", per-cycle round-robin router ports (fair per input), unbounded buffers".to_string() }),
+            self.home_share
         )
     }
 }

@@ -176,7 +176,7 @@ pub struct MemSystem {
     y: Cyc,
     seq: u64, // sequence numbers: request / reply heap keys and DRAM transaction age
     // cache
-    inq: VecDeque<MemReq>, // requests at the cache, accepted in order up to `ports` per cycle
+    inq: VecDeque<MemReq>, // requests at the cache, accepted in order up to `ports` per cycle (AI [361]: the arbiter fills it to `ports`)
     tags: Vec<u64>,        // [set * ways + way] = line + 1, 0 = invalid
     dirty: Vec<bool>,
     plru: Vec<u64>, // tree-PLRU bits per set
@@ -191,6 +191,16 @@ pub struct MemSystem {
     rep_local: BinaryHeap<Reverse<(u64, u64)>>, // (ready, seq) replies to this stack's cores, waiting for the cache->core link
     rep_far: BinaryHeap<Reverse<(u64, u64)>>,   // (ready, seq) replies to other stacks' cores, waiting for the router
     rep_store: HashMap<u64, Done>,              // seq -> the reply, for both heaps
+    // AI [361] (Alex): the cache's request arbiter (arbitrate). Local requests (local_q, through the core->cache link) and far
+    //   requests (far_q, one FIFO per origin stack) are granted into inq, which holds at most `ports` requests: home_share of the
+    //   free slots to this stack's own cores, the rest split evenly between the origin stacks with requests waiting. Unused
+    //   shares go round-robin to whoever still has requests. Fractions of a slot carry over to the next cycle (credit).
+    far_q: Vec<VecDeque<(u64, MemReq)>>, // [origin stack] (far_seq, request): far requests waiting for the arbiter
+    far_seq: u64,                        // arrival order of far requests; the far grants enter inq in this order
+    credit: Vec<f64>,                    // [0] home, [1 + origin stack] far: slots owed (+) or overdrawn (-) carried to the next cycle, in [-1, 1]
+    arb_rr: usize,                       // where the round for unused shares starts (0 home, 1 + origin stack far)
+    arb_far: Vec<(u64, MemReq)>,         // scratch: this cycle's far grants (empty between cycles, not checkpointed)
+    arb_home: Vec<MemReq>,               // scratch: this cycle's local grants
     pub core_in: BwWindow,
     pub core_out: BwWindow,
     pub net: Net,       // AI [308]: this stack's router (net.rs)
@@ -256,6 +266,12 @@ impl MemSystem {
             bw_ring: vec![0; BW_RING],
             bw_cleared: 0,
             local_q: VecDeque::new(),
+            far_q: Vec::new(),
+            far_seq: 0,
+            credit: Vec::new(),
+            arb_rr: 0,
+            arb_far: Vec::new(),
+            arb_home: Vec::new(),
             rep_local: BinaryHeap::new(),
             rep_far: BinaryHeap::new(),
             rep_store: HashMap::new(),
@@ -282,9 +298,126 @@ impl MemSystem {
         self.local_q.push_back(req);
     }
 
-    /// A far request for this stack, ejected from this stack's router this cycle (net_tick); it goes straight to the cache.
-    pub fn submit_far(&mut self, req: MemReq) {
-        self.inq.push_back(req);
+    /// A far request for this stack from `origin`'s cores, ejected from this stack's router this cycle (net_tick); it waits in
+    ///   its origin's queue for the cache arbiter (AI [361]: was straight into inq).
+    pub fn submit_far(&mut self, origin: usize, req: MemReq) {
+        if origin >= self.far_q.len() {
+            self.far_q.resize_with(origin + 1, VecDeque::new);
+        }
+        self.far_seq += 1;
+        self.far_q[origin].push_back((self.far_seq, req));
+    }
+
+    /// AI [361]: far requests waiting for the arbiter.
+    fn far_waiting(&self) -> usize {
+        self.far_q.iter().map(|q| q.len()).sum()
+    }
+
+    /// AI [361]: move up to `n` local requests through the core->cache link window into `out`; returns how many moved.
+    fn take_local(&mut self, now: u64, n: usize, out: &mut Vec<MemReq>) -> usize {
+        let mut got = 0;
+        while got < n {
+            let k = match self.local_q.front() {
+                Some(r) => r.kind,
+                None => break,
+            };
+            if !self.core_in.try_now(now, self.req_bytes(k)) {
+                break;
+            }
+            out.push(self.local_q.pop_front().unwrap());
+            got += 1;
+        }
+        got
+    }
+
+    /// AI [361] (Alex): the cache's request arbiter. Fills inq up to `ports` requests from the local requests and the far ones.
+    ///   1. Shares: home_share of the free slots to this stack's cores (if any local request is waiting), the rest split evenly
+    ///      between the origin stacks with far requests waiting (all of it to one side when the other has nothing). Each
+    ///      requester gets floor(its share + its credit) slots; the fraction left is its credit for the next cycle (dropped when
+    ///      it runs out of requests or does not use its whole share).
+    ///   2. Slots still free go one at a time, round-robin from arb_rr, to whoever still has requests (work conserving); each such
+    ///      slot is taken off the requester's credit, so over many cycles everyone gets its share.
+    ///   The far grants enter inq in their arrival order, then the local ones: with no contention this is exactly the old order
+    ///   (far requests as ejected, then the local requests the core->cache link let through).
+    fn arbitrate(&mut self, now: u64) {
+        let room = self.cfg.ports.saturating_sub(self.inq.len());
+        let nf = self.far_q.len();
+        if self.credit.len() < 1 + nf {
+            self.credit.resize(1 + nf, 0.0);
+        }
+        if room == 0 {
+            return;
+        }
+        let home = !self.local_q.is_empty();
+        let n_far = self.far_q.iter().filter(|q| !q.is_empty()).count();
+        if !home && n_far == 0 {
+            self.credit.iter_mut().for_each(|c| *c = 0.0);
+            return;
+        }
+        let h = if n_far == 0 { 1.0 } else if !home { 0.0 } else { self.cfg.home_share };
+        let fs = if n_far == 0 { 0.0 } else { (1.0 - h) / n_far as f64 };
+        let mut far = std::mem::take(&mut self.arb_far);
+        let mut mine = std::mem::take(&mut self.arb_home);
+        let mut left = room;
+        // 1. shares
+        let mut home_open = home; // false once the local requests or the core->cache link window run out
+        if home {
+            let want = self.credit[0] + room as f64 * h;
+            let q = (want.floor() as usize).min(left);
+            let got = self.take_local(now, q, &mut mine);
+            left -= got;
+            if got < q {
+                home_open = false;
+                self.credit[0] = 0.0;
+            } else {
+                self.credit[0] = (want - q as f64).min(1.0);
+            }
+        } else {
+            self.credit[0] = 0.0;
+        }
+        for i in 0..nf {
+            if self.far_q[i].is_empty() {
+                self.credit[1 + i] = 0.0;
+                continue;
+            }
+            let want = self.credit[1 + i] + room as f64 * fs;
+            let q = (want.floor() as usize).min(left);
+            let got = q.min(self.far_q[i].len());
+            far.extend(self.far_q[i].drain(..got));
+            left -= got;
+            self.credit[1 + i] = if got < q { 0.0 } else { (want - q as f64).min(1.0) };
+        }
+        // 2. unused shares, round-robin
+        let n_src = 1 + nf;
+        let mut s = self.arb_rr % n_src;
+        let mut idle = 0; // requesters passed in a row with nothing to give
+        while left > 0 && idle < n_src {
+            let gave = if s == 0 {
+                home_open && self.take_local(now, 1, &mut mine) == 1
+            } else if let Some(x) = self.far_q[s - 1].pop_front() {
+                far.push(x);
+                true
+            } else {
+                false
+            };
+            if gave {
+                left -= 1;
+                idle = 0;
+                self.credit[s] = (self.credit[s] - 1.0).max(-1.0); // an extra slot is paid back from its next share
+            } else {
+                idle += 1;
+                if s == 0 {
+                    home_open = false;
+                }
+            }
+            s = (s + 1) % n_src;
+        }
+        self.arb_rr = s;
+        far.sort_unstable_by_key(|x| x.0);
+        self.inq.extend(far.drain(..).map(|x| x.1));
+        self.inq.extend(mine.drain(..));
+        self.arb_far = far;
+        self.arb_home = mine;
     }
 
     /// A request's result is known: its reply is ready at `ready` (an atomic a little later) at this stack, and waits for its link
@@ -356,16 +489,9 @@ impl MemSystem {
             self.bw_ring[(self.bw_cleared as usize) % BW_RING] = 0;
             self.bw_cleared += 1;
         }
-        // 1. local requests over the core->cache link
-        while let Some(r) = self.local_q.front() {
-            let b = self.req_bytes(r.kind);
-            if !self.core_in.try_now(now, b) {
-                break;
-            }
-            let r = self.local_q.pop_front().unwrap();
-            self.inq.push_back(r);
-        }
-        // (far requests come in through submit_far, far replies leave the router's ejection port straight to `out`: net_tick)
+        // 1. AI [361]: the arbiter grants local requests (over the core->cache link) and far requests (submit_far) into inq
+        //   (far replies leave the router's ejection port straight to `out`: net_tick)
+        self.arbitrate(now);
         // 2. fills that have landed
         while let Some(Reverse((t, line))) = self.fills.peek().copied() {
             if t > now {
@@ -388,9 +514,10 @@ impl MemSystem {
             self.inq.pop_front();
             accepted += 1;
         }
-        if !self.inq.is_empty() {
+        let far_wait = self.far_waiting(); // AI [361]: far requests held at the arbiter count as waiting at the cache
+        if !self.inq.is_empty() || far_wait > 0 {
             self.stats.port_stall_cycles += 1;
-            self.stats.max_inq = self.stats.max_inq.max(self.inq.len());
+            self.stats.max_inq = self.stats.max_inq.max(self.inq.len() + far_wait);
         }
         // 4. DRAM: one command per channel per cycle, FR-FCFS among ready banks
         for ch in 0..self.chans.len() {
@@ -682,7 +809,7 @@ impl MemSystem {
         format!(
             "MEMSTAT stack {} cycle {} acc {} (rd {} wr {} at {}) hit {:.1}% miss {} merge {} wb {} | row hit {:.1}% empty {:.1}% conflict {:.1}% | \
              dram {} MB = {:.1} GB/s | avg miss {:.0} cyc avg reply {:.1} cyc | bw-held {} ch-cyc mshr-stall {} port-stall {} max inq {} | mshr now {} inq now {} | \
-             links GB/s (held): core-in {:.1} ({}) core-out {:.1} ({}) | waiting: core-in {} replies-out {}",
+             links GB/s (held): core-in {:.1} ({}) core-out {:.1} ({}) | waiting: core-in {} replies-out {} far-in {}",
             self.stack_id, cycle, s.accesses, s.reads, s.writes, s.atomics, hr, s.misses, s.merges, s.writebacks,
             100.0 * s.row_hits as f64 / rows, 100.0 * s.row_empty as f64 / rows, 100.0 * s.row_conflicts as f64 / rows,
             s.dram_bytes >> 20, if cycle > 0 { s.dram_bytes as f64 / cycle as f64 * self.cfg.freq_ghz } else { 0.0 },
@@ -691,7 +818,7 @@ impl MemSystem {
             s.bw_delays, s.mshr_stall_cycles, s.port_stall_cycles, s.max_inq, self.mshr.len(), self.inq.len(),
             self.core_in.bytes as f64 / cycle.max(1) as f64 * self.cfg.freq_ghz, self.core_in.held,
             self.core_out.bytes as f64 / cycle.max(1) as f64 * self.cfg.freq_ghz, self.core_out.held,
-            self.local_q.len(), self.rep_local.len() + self.rep_far.len()
+            self.local_q.len(), self.rep_local.len() + self.rep_far.len(), self.far_waiting()
         ) + &self.net_summary(cycle)
     }
 }
@@ -919,7 +1046,7 @@ mod tests {
             for (nb, m) in a.net.tx.drain(..) { assert_eq!(nb, 1); b.net_arrive(0, m.p, m.dst, t + y.far); }
             b.net_tick(t);
             for r in std::mem::take(&mut b.net.ejected) {
-                b.submit_far(MemReq { arrival: t, addr: 0, kind: MemKind::Read, reply: Some(Reply { origin_stack: r.origin_stack, core_id: r.core_id, register_index: r.register_index, value: 7 }) });
+                b.submit_far(0, MemReq { arrival: t, addr: 0, kind: MemKind::Read, reply: Some(Reply { origin_stack: r.origin_stack, core_id: r.core_id, register_index: r.register_index, value: 7 }) });
             }
             b.tick(t);
             assert!(b.out.is_empty());
@@ -932,6 +1059,52 @@ mod tests {
         assert_eq!(d.reply.value, 7);
         println!("far miss round trip {} cycles", d.ready);
         assert!(d.ready >= 109 + 2 * y.far && d.ready <= 110 + 2 * y.far);
+    }
+
+    #[test]
+    fn arbiter_shares() { // AI [361]: home_share of the free slots to the home cores, the rest split between the far origins
+        let mut c = MemConfig::base("hbm3");
+        c.ports = 8;
+        c.home_share = 0.5;
+        let mut m = MemSystem::with_config(0, c);
+        let req = |o: usize, a: usize| MemReq { arrival: 0, addr: a * 64, kind: MemKind::Read, reply: Some(Reply { origin_stack: o, core_id: 0, register_index: 0, value: 0 }) };
+        for i in 0..100 {
+            m.submit_local(req(0, i));
+            m.submit_far(1, req(1, i));
+            m.submit_far(2, req(2, i));
+        }
+        let count = |m: &MemSystem| { let mut n = [0usize; 3]; for r in m.inq.iter() { n[r.reply.unwrap().origin_stack] += 1; } n };
+        m.arbitrate(0);
+        assert_eq!(count(&m), [4, 2, 2]);
+        assert_eq!(m.inq.front().unwrap().reply.unwrap().origin_stack, 1); // far grants first, in arrival order
+        // a full inq gets nothing more
+        m.arbitrate(1);
+        assert_eq!(m.inq.len(), 8);
+        // no local requests: the far origins share everything (work conserving)
+        m.inq.clear();
+        m.local_q.clear();
+        m.arbitrate(2);
+        assert_eq!(count(&m), [0, 4, 4]);
+        // one requester left: it gets every slot
+        m.inq.clear();
+        m.far_q[2].clear();
+        m.arbitrate(3);
+        assert_eq!(count(&m), [0, 8, 0]);
+        // fractional shares carry over: 3 far origins with 4 slots each get 4/3 per cycle, 4 every 3 cycles
+        let mut c = MemConfig::base("hbm3");
+        c.ports = 8;
+        c.home_share = 0.5;
+        let mut m = MemSystem::with_config(0, c);
+        for i in 0..300 {
+            m.submit_local(req(0, i));
+            for o in 1..4 { m.submit_far(o, req(o, i)); }
+        }
+        let mut n = [0usize; 4];
+        for t in 0..30 {
+            m.arbitrate(t);
+            for r in m.inq.drain(..) { n[r.reply.unwrap().origin_stack] += 1; }
+        }
+        assert_eq!(n, [120, 40, 40, 40]);
     }
 
     #[test]

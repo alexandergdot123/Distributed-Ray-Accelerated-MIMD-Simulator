@@ -3183,21 +3183,22 @@ NL_Y1_GROW:                              # working core: a spawner may post itse
     setmembits r10                       #   while rays in flight are below INFLIGHT_CAP. CLONE_REQUEST still applies rule 2 (no post
     lw r10, RAYS_IN_FLIGHT_LOW           #   with 8+ contexts stuck pushing) and the per-core cooldown.
     lw_d r10, r10, 0
-NL_GROW_OK:                              # AI [355] (Alex): post with p = (100K - rays in flight) / 1M = 1/10 * (100K - f) / 100K per window
+NL_GROW_OK:                              # AI [363] (Alex): Y43 growth rule back (grow only below 25K rays in flight, 1 window in 4); the [350]/[355] p = (100K - f) / 1M rule commented out
+#AI[363]NL_GROW_OK:                              # AI [355] (Alex): post with p = (100K - rays in flight) / 1M = 1/10 * (100K - f) / 100K per window
 #AI[355]NL_GROW_OK:                              # AI [350] (Alex): post with p = (100K - rays in flight) / 400K = 1/4 * (100K - f) / 100K per window
-#AI[350]    add r11, r14, 25000                  # AI [Y34] (Alex): Y16r ramp restored ([276] removed): grow only below 25K rays in flight ([259])
-#AI[350]    blte r11, r10, NL_UNREG, true
-#AI[350]    and r11, r12, 3                      #   and in 1 window of 4 ([244i])
-#AI[350]    bne r11, r14, NL_UNREG, true
-    add r11, r14, 25000                  #   (the old rule was 1 window in 4 below 25K). r10 = rays in flight, r12 = rand16
-    sll r11, r11, 2                      #   r11 = 100000 (immediates are 16-bit)
-    sub r10, r11, r10                    #   r10 = 100000 - rays in flight
-    blte r10, r14, NL_UNREG, true        #   100K or more in flight: no growth
+    add r11, r14, 25000                  # AI [Y34] (Alex): Y16r ramp restored ([276] removed): grow only below 25K rays in flight ([259])
+    blte r11, r10, NL_UNREG, true
+    and r11, r12, 3                      #   and in 1 window of 4 ([244i])
+    bne r11, r14, NL_UNREG, true
+#AI[363]    add r11, r14, 25000                  #   (the old rule was 1 window in 4 below 25K). r10 = rays in flight, r12 = rand16
+#AI[363]    sll r11, r11, 2                      #   r11 = 100000 (immediates are 16-bit)
+#AI[363]    sub r10, r11, r10                    #   r10 = 100000 - rays in flight
+#AI[363]    blte r10, r14, NL_UNREG, true        #   100K or more in flight: no growth
 #AI[355]    mul r10, r10, 41                     #   r10 = (100000 - f) * 41 / 256 = 16015 at f = 0, i.e. 65536 / 4 * (100000 - f) / 100000 (2% low)
 #AI[355]    srl r10, r10, 8
-    mul r10, r10, 67                     #   AI [355]: r10 = (100000 - f) * 67 / 1024 = 6542 at f = 0, i.e. 65536 / 10 * (100000 - f) / 100000 (0.2% low)
-    srl r10, r10, 10
-    blte r10, r12, NL_UNREG, true        #   post only when rand16 < r10
+#AI[363]    mul r10, r10, 67                     #   AI [355]: r10 = (100000 - f) * 67 / 1024 = 6542 at f = 0, i.e. 65536 / 10 * (100000 - f) / 100000 (0.2% low)
+#AI[363]    srl r10, r10, 10
+#AI[363]    blte r10, r12, NL_UNREG, true        #   post only when rand16 < r10
 NL_GROW_POST:
     jmp r13, MY_IDLE_LEAF                #   and only while my region's busy ring is empty (nobody is waiting to be taken there), so the
     jmp r13, IDLE_LEAF_ADDR              #   spawners grow at the rate idle cores actually move and leave no stale entries behind.
@@ -4220,6 +4221,9 @@ CLONE_REG_CNTED:
     xor r2, r2, 15                       #   workers spin without yielding (run 84 stall). Workers keep 32/33 as before.
     beq r2, r14, IRQ_CTX, false
     intdis 34                            # AI [115]: clone requests (34) are served by context 15 only (context 0 enabled it above)
+    intena 32                            # AI [362] (Alex): every worker takes NoC ray deliveries (pipe 32) from the start. Enables are per
+                                         #   context and `relinquish true` copies only the PC, so contexts 1-14 had none until their first
+                                         #   SEND_RAY_LOOP (and odd ones then got 33, which senders do not use)
     and r14, r14, 0
     # ray_base = self.ray_array_base;
     add r1, r14, RAY_ARRAY

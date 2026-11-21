@@ -2972,6 +2972,8 @@ CLONE_REG_DONE:
     intdis 34                            # AI [115]: clone requests (34) are served by context 15 only (context 0 enabled it above)
     intdis 35                            # AI [162]: recruit requests (35) are served by context 15 only
     intena 36                            # AI [184] (Alex): core-list index updates (leaf: mailbox 36 only)
+    intena 32                            # AI [362] (Alex): every worker takes NoC ray deliveries (pipe 32) from the start. Enables are per
+                                         #   context and `relinquish true` copies only the PC, so contexts 1-14 had none until their first send
     and r14, r14, 0
     # ray_base = self.ray_array_base;
     add r1, r14, RAY_ARRAY

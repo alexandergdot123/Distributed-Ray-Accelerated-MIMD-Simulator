@@ -82,10 +82,10 @@ Bytes = 352
 0x00000000,   //PC = 0x0000015C,     line:     .data 0  
 0x00000000,   //PC = 0x00000160,     line:     .data 0  
 0x03C25F30,   //PC = 0x00000164,     line:     .data 63070000  
-0x00000D2F,   //PC = 0x00000168,     line:     .data 3375   # AI [350] (Claude): RAY_ARRAY 0x3500: (0x3500 - 0x44) / 4 = 3375 (spawner growth p = (100K - in flight) / 400K, +3; image ends 0x4E48, node base 0x5000)
+0x00000D2D,   //PC = 0x00000168,     line:     .data 3373   # AI [363] (Claude): RAY_ARRAY 0x34F8: (0x34F8 - 0x44) / 4 = 3373 (Y43 growth rule back, -3; image ends 0x4E40, node base 0x5000)
 0x00000000,   //PC = 0x0000016C,     line:     .data 0   
 0x7744D658,   //PC = 0x00000170,     line:     .data 2001000024                     # AI [290]: + bit 31 / membits of my stack (OWN_STACK_IMAGE); was stack 0, 424
-0x000009F7,   //PC = 0x00000174,     line:     .data 2551   # AI [337] (Claude): leaf RAY_ARRAY 0x2678: (0x2678 - 0x44) / 4 + 106 = 2551 (final pass on stack 0 cores only, +7; image ends 0x3AF8, NODE_ARRAY_TOP 0x4300)
+0x000009F8,   //PC = 0x00000174,     line:     .data 2552   # AI [362] (Claude): leaf RAY_ARRAY 0x267C: (0x267C - 0x44) / 4 + 106 = 2552 (workers enable pipe 32 at start, +1; image ends 0x3AFC, NODE_ARRAY_TOP 0x4300)
 0x00000000,   //PC = 0x00000178,     line:     .data 0   
 0x77465CF8,   //PC = 0x0000017C,     line:     .data 2001100024                     # AI [290]: + bit 31 / membits of my stack (OWN_STACK_IMAGE); was stack 0, 61010024
 0x3FFFFFFF,   //PC = 0x00000180,     line:     .data 0x3FFFFFFF                    # AI [61]: was 0x7FFFFFFF; bit 30 is now the clone-boot flag
