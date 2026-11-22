@@ -23,7 +23,13 @@ pub const REGS_PER_CONTEXT: usize = 16;
 pub const FP_PIPE_STAGES: usize = 4; // cycles from an FP instruction's issue to its result
 pub const DIV_LATENCY: usize = 32; // cycles for a sequential integer divider
 pub const SRAM_SIZE: usize = 56 * 1024; // Per-core SRAM. The interrupt vectors are the top 256 bytes (SRAM_SIZE - 256). Largest images: branch ~53.7 KB, leaf ~49.9 KB.
-
+pub const SRAM_COLLISIONS: bool = false;
+pub const SRAM_BANKS: usize = 8;
+pub const LANES: usize = 1; // issue lanes per core; lane i runs only the contexts with ctx % LANES == i (its bank of the register file)
+pub const FP_ISSUE_PER_CYCLE: usize = 1; // FP-unit instructions (Mul and the FP ops) a core can issue per cycle, over all lanes
+pub const MEM_ISSUE_PER_CYCLE: usize = 1; // DRAM loads / stores / atomics a core can issue per cycle, over all lanes
+pub const NOC_SEND_PER_CYCLE: usize = 1; // SendFlit instructions a core can issue per cycle, over all lanes
+const _: () = assert!(LANES >= 1 && LANES <= CTX_CNT, "LANES must be 1 ..= CTX_CNT");
 // ============================================================================================================================
 // On-chip NoC (core-to-core mesh inside a stack)
 // ============================================================================================================================
@@ -80,6 +86,11 @@ pub fn stack_bytes() -> usize {
     })
 }
 
+pub fn get_bank(addr: u16) -> usize {
+    assert!((addr as usize) < SRAM_SIZE);
+    //AI[373] (addr / (7 * 1024)) as usize
+    ((addr as usize) >> 2) % SRAM_BANKS // AI [373] (Alex): word-interleaved banks: word i of SRAM is in bank i % SRAM_BANKS (parentheses needed: in Rust % binds tighter than >>)
+}
 /// Firmware windows in the whole address space (NPS x stack_bytes / 2 GiB).
 pub fn num_windows() -> usize {
     NPS * stack_bytes() / FW_WINDOW_BYTES
@@ -164,6 +175,33 @@ pub struct StackStats {
     pub branch_hit_pc: u32,          // same for the branch image
     pub branch_hits: u64,
     pub real_done: u64, // real finished rays: atomic adds to RAYS_COMPLETED issued by this stack's cores
+    pub busy: BusyRingStats, // AI [365]: DRAEM_MONITOR=1 busy-ring counters
+}
+
+// AI [365] (Alex): DRAEM_MONITOR=1 busy-ring counters. [364] firmware: one busy ring per stack, ring t at BUSY_RING_LOW + t * 32 KB
+// on its stack: head ticket (+0), tail ticket (+4), count (+8), 4096 slots of 4 B from +20 (slot = core | seq << 16, bit 15 =
+// spawner-growth entry). Counted where this stack's cores issue the DRAM requests; main.rs prints them (BUSYRING lines).
+pub const BUSY_RING_LOW: usize = 1_600_000_000;
+pub const BUSY_RING_COUNT: usize = 8;
+pub const BUSY_RING_BYTES: usize = 32768;
+
+#[derive(Clone, Default)]
+pub struct BusyRingStats {
+    pub post: [[u64; 2]; BUSY_RING_COUNT],        // entries published on ring t (word store into a slot): [busy, spawner growth]
+    pub post_remote: [[u64; 2]; BUSY_RING_COUNT], // ... of those, by a core on another stack than ring t's
+    pub take: [u64; BUSY_RING_COUNT],             // entries claimed from ring t (head ticket atomadd +4)
+    pub take_remote: [u64; BUSY_RING_COUNT],      // ... of those, by a core on another stack than ring t's
+    pub gate_check: [u64; BUSY_RING_COUNT],       // spawner-growth gate reads of ring t's count (branch NL_GROW_POST)
+    pub gate_pc: u32,                             // branch PC of that read (looked up in the listing by main.rs)
+}
+
+/// Ring index and byte offset inside the ring for a DRAM address on a busy ring, else None.
+fn busy_ring_of(addr: usize) -> Option<(usize, usize)> {
+    let off = phys_off(addr).checked_sub(BUSY_RING_LOW)?;
+    if off >= BUSY_RING_COUNT * BUSY_RING_BYTES {
+        return None;
+    }
+    Some((off / BUSY_RING_BYTES, off % BUSY_RING_BYTES))
 }
 
 impl StackStats {
@@ -177,6 +215,7 @@ impl StackStats {
             branch_hit_pc,
             branch_hits: 0,
             real_done: 0,
+            busy: BusyRingStats::default(),
         }
     }
 }
@@ -1143,14 +1182,17 @@ pub struct Core {
 
     x_dim: u16,
     y_dim: u16,
-    fetch_pc: Option<u16>,
+    fetch_pc: [Option<u16>; LANES],
     fp_pipe: SpscQueue<PipelineStage>,
     dram_long_response: Option<Eater<LongDramOp>>, //input from other dram stack
     fp_accumulation: Vec<u32>,
     div_seq: SpscQueue<PipelineStage>,
     context_cnt: usize,
     dram_pending: Vec<LongDramOp>, // AI [128]: DRAM replies received but not yet due
-    context_in_progress: usize,
+    context_in_progress: usize, // context of the lane tick() is working on (between ticks: lane 0's, = lane_ctx[0])
+    lane_ctx: [usize; LANES],   // context each lane is running (lane_ctx[l] % LANES == l)
+    owner_exclusive: bool,      // a getowner owner got past its wait: until relinquish, only the owner may run (LANES > 1)
+    decode_squashes: u64,       // decoded instructions squashed for going over a per-cycle FP / DRAM / NoC-send limit
     register_file: Vec<u32>,
     register_ready: Vec<bool>,
     up_noc: Option<BidirectionalNoc>,    //upwards core
@@ -1181,7 +1223,8 @@ pub struct Core {
     runnable: Vec<bool>,
     sram: [u8; SRAM_SIZE],
     memory_bits: [u32; REGS_PER_CONTEXT],
-
+    bank_used: [bool; SRAM_BANKS],
+    atomic_buffer: [Option<u16>; LANES],
     pc: [u16; REGS_PER_CONTEXT],
 
     output_noc_send: PrioritizedFlitQueue,
@@ -1195,9 +1238,9 @@ pub struct Core {
     noc_recv_fifo: Vec<SpscQueue<u32>>,
     interrupt_enable: Vec<Vec<bool>>,
 
-    fetched_value: Option<u32>,
+    fetched_value: [Option<u32>; LANES],
 
-    decoded_instruction: Option<DecodedInstruction>,
+    decoded_instruction: [Option<DecodedInstruction>; LANES],
     cycle: u64,
 }
 impl Core {
@@ -1293,12 +1336,15 @@ impl Core {
             core_id: id,
             x_dim,
             y_dim,
-            fetch_pc: None,
-            fp_pipe: SpscQueue::<PipelineStage>::new(FP_PIPE_STAGES),
+            fetch_pc: [None; LANES],
+            fp_pipe: SpscQueue::<PipelineStage>::new(FP_PIPE_STAGES * FP_ISSUE_PER_CYCLE),
             dram_pending: Vec::new(),
             context_cnt: 1,
             ctx_ownership: 0,
             context_in_progress: 0,
+            lane_ctx: std::array::from_fn(|l| l),
+            owner_exclusive: false,
+            decode_squashes: 0,
             fp_accumulation: vec![(0.0f32).to_bits(); CTX_CNT],
             register_file: regfile,
             register_ready: vec![true; CTX_CNT * REGS_PER_CONTEXT],
@@ -1326,8 +1372,8 @@ impl Core {
             },
             interrupt_enable: vec![vec![false; NUM_NOC_PIPES]; CTX_CNT],
             div_seq: SpscQueue::<PipelineStage>::new(1),
-            fetched_value: None,
-            decoded_instruction: None,
+            fetched_value: [None; LANES],
+            decoded_instruction: [None; LANES],
             cycle: 0,
             output_noc_send: PrioritizedFlitQueue::new(OUTPUT_NOC_FIFO_CAPACITY),
             reject_send: PrioritizedFlitQueue::new(REJECT_SEND_FIFO_CAPACITY),
@@ -1359,6 +1405,8 @@ impl Core {
             core_busy: vec![],
             monitor: monitor_enabled(),
             ready_hist: if ready_hist_enabled() { Some([0; 16]) } else { None },
+            bank_used: [false; SRAM_BANKS],
+            atomic_buffer: [None; LANES],
         }
     }
     fn dump_instruction(&self, inst: &DecodedInstruction) {
@@ -1706,6 +1754,7 @@ impl Core {
         }
     }
     pub fn debug_membits(&self, ctx: usize) -> u32 { self.memory_bits[ctx] }
+    pub fn decode_squashes(&self) -> u64 { self.decode_squashes }
     pub fn debug_reg(&self, ctx: usize, r: usize) -> u32 { self.register_file[ctx * REGS_PER_CONTEXT + r] }
     /// (ctx_ownership, per-context pcs, runnable flags, branch-image flag from the SRAM header word at 0x38), for end-of-run dumps.
     pub fn debug_state(&self) -> (i8, Vec<u16>, Vec<bool>, u32) {
@@ -1778,7 +1827,6 @@ impl Core {
             self.core_id
         );
         if *address & 0x3 != 0 {
-            self.dump_instruction(&self.decoded_instruction.unwrap());
             assert!(
                 *address & 0x3 == 0,
                 "WORD NOT ALIGNED!, core: {}",
@@ -1829,7 +1877,7 @@ impl Core {
     /// operands (and, as the issue logic requires, the destination for WAW) are ready. A context spinning in a poll loop counts.
     fn ctx_can_issue(&self, c: usize) -> bool {
         // runnable is cleared for a getowner owner and is still false for context 0 during boot, yet both run: count them too
-        if !(self.runnable[c] || c == self.context_in_progress || self.ctx_ownership == c as i8) {
+        if !(self.runnable[c] || self.lane_ctx.contains(&c) || self.ctx_ownership == c as i8) {
             return false;
         }
         let pc = self.pc[c];
@@ -1885,6 +1933,35 @@ impl Core {
         stats.dram_pc[(isb * 4096 + pcw) * MAX_STACKS + phys_stack(addr)] += 1;
     }
 
+    /// AI [365]: busy-ring counters (StackStats::busy, DRAEM_MONITOR=1 only). kind 0: word store, 1: atomadd of `value`, 2: word load.
+    fn note_busy_ring(&self, stats: &mut StackStats, kind: u8, addr: usize, value: u32) {
+        if !self.monitor {
+            return;
+        }
+        let Some((t, sub)) = busy_ring_of(addr) else { return };
+        let remote = self.top_bits_dram_stack != phys_stack(addr);
+        let b = &mut stats.busy;
+        match kind {
+            0 if sub >= 20 => {
+                let g = ((value >> 15) & 1) as usize;
+                b.post[t][g] += 1;
+                if remote {
+                    b.post_remote[t][g] += 1;
+                }
+            }
+            1 if sub == 0 && value == 4 => {
+                b.take[t] += 1;
+                if remote {
+                    b.take_remote[t] += 1;
+                }
+            }
+            2 if sub == 8 && self.read_sram_word(&0x38u16) != 0 && self.pc[self.context_in_progress] as u32 == b.gate_pc => {
+                b.gate_check[t] += 1;
+            }
+            _ => {}
+        }
+    }
+
     pub fn read_sram_word(&self, address: &u16) -> u32 {
         assert!(
             address & 0x3 == 0,
@@ -1899,6 +1976,79 @@ impl Core {
         u32::from_le_bytes(self.sram_bytes::<4>(*address, "word"))
     }
 
+    /// FP-unit instruction (counts against FP_ISSUE_PER_CYCLE): the FP ops and Mul, which runs in the FP pipe.
+    fn uses_fp_unit(op: Operation) -> bool {
+        matches!(op, Operation::Mul | Operation::FPAdd | Operation::FPMul | Operation::FPSub | Operation::FPMac | Operation::FPEQ
+            | Operation::FPLT | Operation::FPStoreAccumulator | Operation::FPMinMax)
+    }
+    /// DRAM request (counts against MEM_ISSUE_PER_CYCLE).
+    fn uses_mem_port(op: Operation) -> bool {
+        matches!(op, Operation::ReadSignedByteDram | Operation::ReadUnsignedByteDram | Operation::ReadSignedHalfDram
+            | Operation::ReadUnsignedHalfDram | Operation::ReadWordDram | Operation::StoreWordDram | Operation::StoreHalfDram
+            | Operation::StoreByteDram | Operation::AtomicAddDram)
+    }
+    /// NoC send (counts against NOC_SEND_PER_CYCLE).
+    fn uses_noc_send(op: Operation) -> bool {
+        matches!(op, Operation::SendFlit)
+    }
+    /// The running context of the current lane (context_in_progress) may not run now: another context owns the core and this one
+    /// is not runnable, or the owner got past getowner (owner_exclusive). Never true with LANES == 1 (one lane: the old schedule).
+    fn lane_blocked(&self) -> bool {
+        let c = self.context_in_progress;
+        LANES > 1 && self.ctx_ownership >= 0 && self.ctx_ownership as usize != c && (self.owner_exclusive || !self.runnable[c])
+    }
+    /// Context switch on `lane` (context_in_progress = its running context): the next runnable context this lane owns
+    /// (ctx % LANES == lane), round robin after the current one. None: stay (no owner), the owner (if this lane owns it), or stay
+    /// blocked (the owner is on another lane). With LANES == 1 this is the old search over all CTX_CNT contexts.
+    fn switch_lane_ctx(&mut self, lane: usize) {
+        let cur = self.context_in_progress;
+        let n = (CTX_CNT - lane + LANES - 1) / LANES; // contexts this lane owns
+        let pos = cur / LANES;
+        let mut next_ctx = None;
+        for k in 1..n {
+            let c = lane + ((pos + k) % n) * LANES;
+            if self.runnable[c] && !(LANES > 1 && self.owner_exclusive && self.ctx_ownership != c as i8) {
+                next_ctx = Some(c);
+                break;
+            }
+        }
+        self.context_in_progress = match next_ctx {
+            Some(idx) => idx,
+            None => {
+                if self.ctx_ownership == -1 {
+                    cur
+                } else if self.ctx_ownership as usize % LANES == lane {
+                    self.ctx_ownership as usize
+                } else {
+                    cur
+                }
+            }
+        };
+    }
+
+    /// SRAM address the execute stage of a local load / store / atomic add will use (same address math as those arms in tick), None
+    /// for every other operation. Used for the bank-collision check before an instruction executes.
+    fn sram_access_addr(&self, instr: &DecodedInstruction) -> Option<u16> {
+        match instr.operation {
+            Operation::StoreByte | Operation::StoreHalf | Operation::StoreWord => Some(if instr.is_imm {
+                instr.imm_0 as u16
+            } else {
+                (self.reg(instr.sr1) as u32 + instr.imm_0) as u16
+            }),
+            Operation::LoadByteSigned
+            | Operation::LoadByteUnsigned
+            | Operation::LoadHalfSigned
+            | Operation::LoadHalfUnsigned
+            | Operation::LoadWord => Some(if instr.imm_1 != 0 {
+                instr.imm_0 as u16
+            } else {
+                (self.reg(instr.sr1) as u16).wrapping_add(instr.imm_0 as u16)
+            }),
+            Operation::AtomicAdd => Some(self.reg(instr.sr1) as u32 as u16),
+            _ => None,
+        }
+    }
+
     pub fn tick(
         &mut self,
         dram: &mut Vec<u32>,
@@ -1907,6 +2057,27 @@ impl Core {
         cores_to_monitor: &Vec<u32>,
         context_to_monitor: &i32,
     ) {
+        let mut stall = [false; LANES]; // structural hazard (SRAM bank / FP unit / memory port): the lane holds and replays next cycle
+        let mut flush = [false; LANES];
+        let mut fp_instruction_executed = 0;
+        let mut mem_instructions_executed = 0;
+        let mut noc_sends_executed = 0;
+        let mut relinquish_lane: Option<usize> = None; // relinquish true moved every context's pc: the other lanes refetch
+        for lane in 0..LANES {
+            let atomic_op = self.atomic_buffer[lane];
+            match atomic_op {
+                None => {}
+                Some(addr) => {
+                    if SRAM_COLLISIONS && self.bank_used[get_bank(addr)] {
+                        stall[lane] = true;
+                    }
+                    else {
+                        self.bank_used[get_bank(addr)] = true;
+                        self.atomic_buffer[lane] = None;
+                    }
+                }
+            }
+        }
         while self.fp_pipe.peek().is_some()
             && self.fp_pipe.peek().unwrap().cycle_to_read <= self.cycle
         {
@@ -1946,21 +2117,31 @@ impl Core {
         }
 
         self.cycle_noc();
-
         if self.ready_hist.is_some() && self.cycle % READY_SAMPLE == 0 { // how many worker contexts could issue (context 15, the interrupt loop, left out)
             let n = (0..15).filter(|&c| self.ctx_can_issue(c)).count();
             if let Some(h) = self.ready_hist.as_mut() { h[n] += 1; }
         }
 
-        let mut flush = false;
-        let mut long_latency_op = false;
-        let mut switch_ctx = false;
-        if let Some(instruction_to_execute) = self.decoded_instruction {
+        let mut long_latency_op = [false; LANES];
+        let mut switch_ctx = [false; LANES];
+        for lane_k in 0..LANES {
+        let lane = (self.cycle as usize + lane_k) % LANES; // lane priority rotates each cycle (who wins a bank / FP / memory-port conflict)
+        self.context_in_progress = self.lane_ctx[lane];
+        if self.lane_blocked() {
+            // this lane's context may not run now: drop its pipeline and look for one of its contexts that may
+            switch_ctx[lane] = true;
+            self.switch_lane_ctx(lane);
+            flush[lane] = true;
+            self.lane_ctx[lane] = self.context_in_progress;
+            continue;
+        }
+
+        if let Some(instruction_to_execute) = self.decoded_instruction[lane] {
             let number_of_instructions = num_source_registers(&instruction_to_execute);
             match number_of_instructions {
                 0 => {}
                 1 => {
-                    switch_ctx = !self.register_ready
+                    switch_ctx[lane] = !self.register_ready
                         [self.reg_idx(instruction_to_execute.sr1)];
                 }
                 2 => {
@@ -1968,7 +2149,7 @@ impl Core {
                         [self.reg_idx(instruction_to_execute.sr1)];
                     let sr2_ready = self.register_ready
                         [self.reg_idx(instruction_to_execute.sr2)];
-                    switch_ctx = !(sr1_ready && sr2_ready);
+                    switch_ctx[lane] = !(sr1_ready && sr2_ready);
                 }
                 _ => panic!("INVALID NUMBER OF SOURCE REGISTERS"),
             }
@@ -1988,26 +2169,44 @@ impl Core {
                 let dr_ready = self.register_ready
                     [self.reg_idx(instruction_to_execute.dr)];
                 if !dr_ready {
-                    switch_ctx = true;
+                    switch_ctx[lane] = true;
                 }
             } else if instruction_to_execute.dr != REGS_PER_CONTEXT - 1
                 && !self.register_ready[self.reg_idx(instruction_to_execute.dr)]
             {
                 // Write-after-write interlock: an instruction that writes a register whose long-latency (DRAM / div / fp) result is
                 // still in flight must wait, or that late result would overwrite the newer value.
-                switch_ctx = true;
+                switch_ctx[lane] = true;
             }
             if let Operation::Div | Operation::Mod = instruction_to_execute.operation {
                 if !self.div_seq.is_empty() {
-                    switch_ctx = true;
+                    switch_ctx[lane] = true;
                 }
             }
             assert!(
                 instruction_to_execute.pc == self.pc[self.context_in_progress],
                 "PC MISMATCH DURING EXECUTION"
             );
-
-            if !switch_ctx {
+            if SRAM_COLLISIONS && !switch_ctx[lane] && !stall[lane] {
+                // Bank check before the per-PC stats / trace below, so an instruction that stalls on a busy bank is counted once (when it executes).
+                if let Some(addr) = self.sram_access_addr(&instruction_to_execute) {
+                    if self.bank_used[get_bank(addr)] {
+                        stall[lane] = true;
+                    }
+                }
+            }
+            if !switch_ctx[lane] && !stall[lane] {
+                // FP unit and memory port are shared by the lanes: a lane that finds this cycle's slots used holds and replays
+                let op = instruction_to_execute.operation;
+                // (decode squashes the excess, so this only trips if that bookkeeping is ever wrong)
+                if (Self::uses_fp_unit(op) && fp_instruction_executed >= FP_ISSUE_PER_CYCLE)
+                    || (Self::uses_mem_port(op) && mem_instructions_executed >= MEM_ISSUE_PER_CYCLE)
+                    || (Self::uses_noc_send(op) && noc_sends_executed >= NOC_SEND_PER_CYCLE)
+                {
+                    stall[lane] = true;
+                }
+            }
+            if !switch_ctx[lane] && !stall[lane] {
                 { // triangle-hit counts and the per-PC execution count (StackStats)
                     let pcv = self.pc[self.context_in_progress] as u32;
                     let isb = self.read_sram_word(&0x38u16) != 0;
@@ -2123,7 +2322,7 @@ impl Core {
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::Mul => {
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as i16 as i32 as u32
                         } else {
@@ -2140,7 +2339,7 @@ impl Core {
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::Div => {
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as i16 as i32 as u32
                         } else {
@@ -2157,7 +2356,7 @@ impl Core {
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::Mod => {
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
                         let sr2_val = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as i16 as i32 as u32
                         } else {
@@ -2174,7 +2373,7 @@ impl Core {
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::FPAdd => {
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
 
                         let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
@@ -2208,7 +2407,7 @@ impl Core {
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::FPMul => {
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
 
                         let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
@@ -2242,7 +2441,7 @@ impl Core {
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::FPSub => {
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
 
                         let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
@@ -2309,7 +2508,7 @@ impl Core {
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::FPEQ => {
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
 
                         let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
@@ -2364,7 +2563,7 @@ impl Core {
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::FPLT => {
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
 
                         let (r1, r2) = (self.reg(instruction_to_execute.sr1), self.reg(instruction_to_execute.sr2));
 
@@ -2440,7 +2639,7 @@ impl Core {
                             ))
                             .to_bits() as u32,
                         };
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
                         let _ = self.fp_pipe.push(PipelineStage {
                             cycle_to_read: self.cycle + FP_PIPE_STAGES as u64,
                             calculated_val: accumulated_value,
@@ -2482,7 +2681,7 @@ impl Core {
                             }
                         };
                         assert!(!self.fp_pipe.is_full(), "FP PIPE IS FULL");
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
 
                         let fpminmax_pipe_stage: PipelineStage = PipelineStage {
                             cycle_to_read: self.cycle + FP_PIPE_STAGES as u64,
@@ -2493,51 +2692,31 @@ impl Core {
                         let _ = self.fp_pipe.push(fpminmax_pipe_stage);
                         self.pc[self.context_in_progress] += 4;
                     }
-                    Operation::StoreByte => {
-                        let byte = self.reg(instruction_to_execute.dr) as u8;
-                        if instruction_to_execute.is_imm {
-                            self.write_sram_byte(byte, &(instruction_to_execute.imm_0 as u16));
-                            if tracing {
-                                println!(
-                                    "Local Write to {:0x} - Value: {}",
-                                    &(instruction_to_execute.imm_0),
-                                    byte
-                                );
-                            }
-                        } else {
-                            let address = (self.reg(instruction_to_execute.sr1) as u32 + instruction_to_execute.imm_0) as u16;
-                            self.write_sram_byte(byte, &address);
-                            if tracing {
-                                println!("Local Write to {:0x} - Value: {}", address, byte);
-                            }
-                        }
-                        self.pc[self.context_in_progress] += 4;
-                    }
-                    Operation::StoreHalf => {
-                        let half = self.reg(instruction_to_execute.dr) as u16;
+                    Operation::StoreByte
+                    | Operation::StoreHalf
+                    | Operation::StoreWord => {
+                        let value = self.reg(instruction_to_execute.dr) as u32;
                         let address = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as u16
                         } else {
                             (self.reg(instruction_to_execute.sr1) as u32 + instruction_to_execute.imm_0) as u16
                         };
-                        self.write_sram_half(half, &(address));
-                        self.pc[self.context_in_progress] += 4;
-                        if tracing {
-                            println!("Local Write to {:0x} - Value: {}", address, half);
-                        }
-                    }
-                    Operation::StoreWord => {
-                        let word = self.reg(instruction_to_execute.dr) as u32;
-                        let address = if instruction_to_execute.is_imm {
-                            instruction_to_execute.imm_0 as u16
-                        } else {
-                            (self.reg(instruction_to_execute.sr1) as u32 + instruction_to_execute.imm_0) as u16
-                        };
-                        self.write_sram_word(word, &address);
 
-                        self.pc[self.context_in_progress] += 4;
-                        if tracing {
-                            println!("Local Write to {:0x} - Value: {}", address, word);
+                        if SRAM_COLLISIONS && self.bank_used[get_bank(address)] {
+                            stall[lane] = true;
+                        }
+                        else {
+                            self.bank_used[get_bank(address)] = true;
+                            match instruction_to_execute.operation {
+                                Operation::StoreByte => self.write_sram_byte(value as u8, &address),
+                                Operation::StoreHalf => self.write_sram_half(value as u16, &address),
+                                Operation::StoreWord => self.write_sram_word(value, &address),
+                                _ => unreachable!(),
+                            }
+                            if tracing {
+                                println!("Local Write to {:0x} - Value: {}", address, value);
+                            }
+                            self.pc[self.context_in_progress] += 4;
                         }
                     }
                     Operation::LoadByteSigned
@@ -2565,12 +2744,18 @@ impl Core {
 
                             _ => unreachable!(),
                         };
-                        self.set_reg(instruction_to_execute.dr, value);
 
-                        if tracing {
-                            println!("Local Read from {:0x} - Value: {}", address, value);
+                        if SRAM_COLLISIONS && self.bank_used[get_bank(address)] {
+                            stall[lane] = true;
                         }
-                        self.pc[self.context_in_progress] += 4;
+                        else {
+                            self.bank_used[get_bank(address)] = true;
+                            self.set_reg(instruction_to_execute.dr, value);
+                            if tracing {
+                                println!("Local Read from {:0x} - Value: {}", address, value);
+                            }
+                            self.pc[self.context_in_progress] += 4;
+                        }
                     }
 
                     Operation::AtomicAdd => {
@@ -2581,22 +2766,29 @@ impl Core {
                         } else {
                             self.reg(instruction_to_execute.sr2)
                         };
-                        self.write_sram_word(old_val + increment, &address);
-                        self.set_reg(instruction_to_execute.dr, old_val);
-                        if tracing {
-                            println!("Local Atomadd from {:0x} - Old Value: {}", address, old_val);
+                        if SRAM_COLLISIONS && self.bank_used[get_bank(address)] {
+                            stall[lane] = true;
                         }
-                        self.pc[self.context_in_progress] += 4;
+                        else {
+                            self.bank_used[get_bank(address)] = true;
+                            if tracing {
+                                println!("Local Atomadd from {:0x} - Old Value: {}", address, old_val);
+                            }
+                            self.write_sram_word(old_val + increment, &address);
+                            self.pc[self.context_in_progress] += 4;
+                            self.set_reg(instruction_to_execute.dr, old_val);
+                            self.atomic_buffer[lane] = Some(address);
+                        }
                     }
                     Operation::BranchEq => {
                         if self.reg(instruction_to_execute.dr) == self.reg(instruction_to_execute.sr1)
                         {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
                             self.note_branch_taken(stats, instruction_to_execute.pc);
-                            flush = !instruction_to_execute.branch_hint;
+                            flush[lane] = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
-                            flush = instruction_to_execute.branch_hint;
+                            flush[lane] = instruction_to_execute.branch_hint;
                         }
                     }
                     Operation::BranchNe => {
@@ -2604,10 +2796,10 @@ impl Core {
                         {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
                             self.note_branch_taken(stats, instruction_to_execute.pc);
-                            flush = !instruction_to_execute.branch_hint;
+                            flush[lane] = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
-                            flush = instruction_to_execute.branch_hint;
+                            flush[lane] = instruction_to_execute.branch_hint;
                         }
                     }
                     Operation::BranchLTE => {
@@ -2615,10 +2807,10 @@ impl Core {
                         if is_lt {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
                             self.note_branch_taken(stats, instruction_to_execute.pc);
-                            flush = !instruction_to_execute.branch_hint;
+                            flush[lane] = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
-                            flush = instruction_to_execute.branch_hint;
+                            flush[lane] = instruction_to_execute.branch_hint;
                         }
                     }
                     Operation::BranchGT => {
@@ -2626,10 +2818,10 @@ impl Core {
                         if is_gt {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
                             self.note_branch_taken(stats, instruction_to_execute.pc);
-                            flush = !instruction_to_execute.branch_hint;
+                            flush[lane] = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
-                            flush = instruction_to_execute.branch_hint;
+                            flush[lane] = instruction_to_execute.branch_hint;
                         }
                     }
                     Operation::BranchGTU => {
@@ -2637,10 +2829,10 @@ impl Core {
                         if is_gt {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
                             self.note_branch_taken(stats, instruction_to_execute.pc);
-                            flush = !instruction_to_execute.branch_hint;
+                            flush[lane] = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
-                            flush = instruction_to_execute.branch_hint;
+                            flush[lane] = instruction_to_execute.branch_hint;
                         }
                     }
                     Operation::BranchLTEU => {
@@ -2648,10 +2840,10 @@ impl Core {
                         if is_lt {
                             self.pc[self.context_in_progress] = instruction_to_execute.imm_0 as u16;
                             self.note_branch_taken(stats, instruction_to_execute.pc);
-                            flush = !instruction_to_execute.branch_hint;
+                            flush[lane] = !instruction_to_execute.branch_hint;
                         } else {
                             self.pc[self.context_in_progress] += 4;
-                            flush = instruction_to_execute.branch_hint;
+                            flush[lane] = instruction_to_execute.branch_hint;
                         }
                     }
                     Operation::Jump => {
@@ -2659,7 +2851,7 @@ impl Core {
                         self.pc[self.context_in_progress] = if instruction_to_execute.is_imm {
                             instruction_to_execute.imm_0 as u16
                         } else {
-                            flush = true;
+                            flush[lane] = true;
                             self.reg(instruction_to_execute.sr2) as u16
                         };
                         self.set_reg(instruction_to_execute.dr, temp);
@@ -2672,7 +2864,7 @@ impl Core {
                                 & 0x3F
                         };
                         if fifo_idx >= NUM_NOC_PIPES {
-                            self.dump_instruction(&self.decoded_instruction.unwrap());
+                            self.dump_instruction(&self.decoded_instruction[lane].unwrap());
                             panic!("BAD PIPE INDEX");
                         }
                         if let Some(val) = self.noc_recv_fifo[fifo_idx].pop() {
@@ -2680,7 +2872,7 @@ impl Core {
                             self.pc[self.context_in_progress] += 4;
                             if !self.quiet_irq { println!("Core {} at context {} is clearing interrupt from mailbox pipe {}", self.core_id, self.context_in_progress ,fifo_idx); }
                         } else {
-                            switch_ctx = true;
+                            switch_ctx[lane] = true;
                         }
                     }
                     Operation::NonBlockVal => {
@@ -2706,7 +2898,7 @@ impl Core {
                         }
                     }
                     Operation::Yield => {
-                        switch_ctx = true;
+                        switch_ctx[lane] = true;
                         if self.ctx_ownership >= 0 {
                             self.runnable[self.context_in_progress] = false;
                             assert!(
@@ -2751,8 +2943,9 @@ impl Core {
                         }
                         if !any_runnable {
                             self.pc[self.context_in_progress] += 4;
+                            self.owner_exclusive = true;
                         } else {
-                            switch_ctx = true;
+                            switch_ctx[lane] = true;
                         }
                     }
                     Operation::SetCtx => {
@@ -2775,7 +2968,7 @@ impl Core {
                     Operation::RelinquishOwnership => {
                         if self.ctx_ownership != self.context_in_progress as i8 {
                             println!("BAD CORE: {}", self.core_id);
-                            self.dump_instruction(&self.decoded_instruction.unwrap());
+                            self.dump_instruction(&self.decoded_instruction[lane].unwrap());
                             println!(
                                 "self.context_in_progress: {}, self.ctx_ownership: {}",
                                 self.context_in_progress, self.ctx_ownership
@@ -2786,11 +2979,13 @@ impl Core {
                             "STUPID PROGRAMMER"
                         );
                         self.ctx_ownership = -1;
+                        self.owner_exclusive = false;
                         self.pc[self.context_in_progress] += 4;
                         if instruction_to_execute.imm_1 != 0 {
                             for context in 0..CTX_CNT {
                                 self.pc[context] = self.pc[self.context_in_progress];
                             }
+                            relinquish_lane = Some(lane);
                         }
                     }
                     Operation::EnableInterrupts => {
@@ -2833,7 +3028,7 @@ impl Core {
                     | Operation::ReadSignedHalfDram
                     | Operation::ReadUnsignedHalfDram
                     | Operation::ReadWordDram => {
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
                         let op = instruction_to_execute.operation;
                         let (bytes, name) = match op {
                             Operation::ReadSignedByteDram | Operation::ReadUnsignedByteDram => (1usize, "Byte"),
@@ -2852,6 +3047,9 @@ impl Core {
                             println!("address: {}", dram_address);
                         }
                         self.note_dram_pc(stats, dram_address);
+                        if bytes == 4 {
+                            self.note_busy_ring(stats, 2, dram_address, 0); // AI [365]
+                        }
                         let register_index = self.reg_idx(instruction_to_execute.dr);
                         if self.top_bits_dram_stack != phys_stack(dram_address) {
                             self.dram_bytes_read_far += bytes;
@@ -2892,6 +3090,9 @@ impl Core {
                         );
                         let value_to_store = self.reg(instruction_to_execute.dr) & mask;
                         self.note_dram_pc(stats, dram_address);
+                        if bytes == 4 {
+                            self.note_busy_ring(stats, 0, dram_address, value_to_store); // AI [365]
+                        }
                         if self.top_bits_dram_stack != phys_stack(dram_address) {
                             self.dram_bytes_wrote_far += bytes;
                             let req = self.far_request(&instruction_to_execute, dram_address, 0, value_to_store);
@@ -2909,7 +3110,7 @@ impl Core {
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::AtomicAddDram => {
-                        long_latency_op = true;
+                        long_latency_op[lane] = true;
                         let dram_address =
                             self.reg(instruction_to_execute.sr1) as usize
                                 | (self.memory_bits[self.context_in_progress] as usize) << 32;
@@ -2932,6 +3133,7 @@ impl Core {
                             self.core_id
                         );
                         self.note_dram_pc(stats, dram_address);
+                        self.note_busy_ring(stats, 1, dram_address, value_to_store as u32); // AI [365]
                         if self.top_bits_dram_stack != phys_stack(dram_address) {
                             self.dram_bytes_wrote_far += 4;
                             self.dram_bytes_read_far += 4;
@@ -2974,7 +3176,7 @@ impl Core {
                         };
 
                         if self.output_noc_send.is_full_for(outgoing_flit.mailbox_id) {
-                            switch_ctx = true;
+                            switch_ctx[lane] = true;
                         } else {
                             self.flits_sent += 1;
                             self.flit_sent_manhattan_distance_traversed +=
@@ -2989,50 +3191,80 @@ impl Core {
                         self.pc[self.context_in_progress] += 4;
                     }
                     Operation::SwitchCtx => {
-                        switch_ctx = true;
+                        switch_ctx[lane] = true;
                         self.pc[self.context_in_progress] += 4;
                     }
+                }
+                if !switch_ctx[lane] && !stall[lane] {
+                    if Self::uses_fp_unit(instruction_to_execute.operation) { fp_instruction_executed += 1; }
+                    if Self::uses_mem_port(instruction_to_execute.operation) { mem_instructions_executed += 1; }
+                    if Self::uses_noc_send(instruction_to_execute.operation) { noc_sends_executed += 1; }
                 }
             } else if self.monitor {
                 while self.core_busy.len() <= self.cycle as usize / NOC_UTIL_EPOCH_LEN {
                     self.core_busy.push(0);
                 }
                 self.core_busy[self.cycle as usize / NOC_UTIL_EPOCH_LEN] += 1
-            }
+            } 
             self.set_reg(REGS_PER_CONTEXT - 1, (CTX_CNT * self.core_id as usize + self.context_in_progress) as u32);
-            if long_latency_op && instruction_to_execute.dr != REGS_PER_CONTEXT - 1 {
+            if long_latency_op[lane] && instruction_to_execute.dr != REGS_PER_CONTEXT - 1 {
                 let i = self.reg_idx(instruction_to_execute.dr);
                 self.register_ready[i] = false;
             }
-            if switch_ctx {
-                let mut next_ctx = None;
-                let mut search_idx = (self.context_in_progress + 1) % CTX_CNT;
-                while search_idx != self.context_in_progress {
-                    if self.runnable[search_idx] {
-                        next_ctx = Some(search_idx);
-                        break;
-                    }
-                    search_idx = (search_idx + 1) % CTX_CNT;
-                }
-                self.context_in_progress = match next_ctx {
-                    Some(idx) => idx,
-                    None => {
-                        if self.ctx_ownership == -1 {
-                            self.context_in_progress
-                        } else {
-                            self.ctx_ownership.try_into().expect("There was no owner")
-                        }
-                    }
-                };
-                flush = true;
+            if switch_ctx[lane] {
+                self.switch_lane_ctx(lane);
+                flush[lane] = true;
             }
         }
+        self.lane_ctx[lane] = self.context_in_progress;
+        }
+        if let Some(rl) = relinquish_lane {
+            for l in 0..LANES {
+                if l != rl {
+                    flush[l] = true; // their fetched / decoded words are from the old pcs
+                }
+            }
+        }
+
+        // Decode-stage squash: next cycle's execute may issue at most FP_ISSUE_PER_CYCLE FP-unit, MEM_ISSUE_PER_CYCLE DRAM and
+        // NOC_SEND_PER_CYCLE send instructions over all lanes. Lanes holding a stalled instruction keep their slot (counted first),
+        // then the lanes are taken in next cycle's priority order; a newly decoded instruction over a limit is squashed: it is
+        // dropped and refetched from its own pc this cycle (decoded next cycle, executes the cycle after).
+        let mut next_fp = 0;
+        let mut next_mem = 0;
+        let mut next_noc = 0;
+        for l in 0..LANES {
+            if stall[l] && !flush[l] {
+                if let Some(d) = &self.decoded_instruction[l] {
+                    if Self::uses_fp_unit(d.operation) { next_fp += 1; }
+                    if Self::uses_mem_port(d.operation) { next_mem += 1; }
+                    if Self::uses_noc_send(d.operation) { next_noc += 1; }
+                }
+            }
+        }
+        for lane_k in 0..LANES {
+        let lane = (self.cycle as usize + 1 + lane_k) % LANES; // next cycle's lane priority
+        self.context_in_progress = self.lane_ctx[lane];
+        if stall[lane] && !flush[lane] {
+            // Structural stall: nothing on this lane executed and its pc did not move. Keep its decoded instruction, fetched word and
+            // fetch_pc so the same instruction replays next cycle, and skip its fetch (it would use a bank). The other lanes go on.
+            // A context switch (flush) in the same cycle wins: the flush path below refetches pc[new context] as usual.
+            continue;
+        }
+        if self.lane_blocked() {
+            // nothing of this lane may run: empty pipeline, no fetch
+            self.fetched_value[lane] = None;
+            self.fetch_pc[lane] = None;
+            self.decoded_instruction[lane] = None;
+            continue;
+        }
+
         let next_fetched_value: Option<u32>;
         let next_fetch_pc: Option<u16>;
-        let next_decoded: Option<DecodedInstruction>;
+        let mut next_decoded: Option<DecodedInstruction>;
 
-        if !flush {
-            match (self.fetched_value, self.fetch_pc) {
+        if !flush[lane] {
+            match (self.fetched_value[lane], self.fetch_pc[lane]) {
                 (Some(word), Some(pc)) => {
                     next_decoded = Some(decode_instruction(word, pc));
                 }
@@ -3049,7 +3281,28 @@ impl Core {
             next_decoded = None;
         }
 
-        let next_req_pc: u16 = if flush {
+        let mut squash_pc: Option<u16> = None;
+        if let Some(d) = &next_decoded {
+            let op = d.operation;
+            if (Self::uses_fp_unit(op) && next_fp >= FP_ISSUE_PER_CYCLE)
+                || (Self::uses_mem_port(op) && next_mem >= MEM_ISSUE_PER_CYCLE)
+                || (Self::uses_noc_send(op) && next_noc >= NOC_SEND_PER_CYCLE)
+            {
+                squash_pc = Some(d.pc as u16);
+            } else {
+                if Self::uses_fp_unit(op) { next_fp += 1; }
+                if Self::uses_mem_port(op) { next_mem += 1; }
+                if Self::uses_noc_send(op) { next_noc += 1; }
+            }
+        }
+        if squash_pc.is_some() {
+            next_decoded = None;
+            self.decode_squashes += 1;
+        }
+
+        let next_req_pc: u16 = if let Some(sp) = squash_pc {
+            sp
+        } else if flush[lane] {
             self.pc[self.context_in_progress]
         } else if let Some(instr) = &next_decoded {
             let is_control = matches!(
@@ -3073,14 +3326,24 @@ impl Core {
             self.pc[self.context_in_progress]
         };
 
-        next_fetched_value = Some(self.read_sram_word(&next_req_pc));
-        next_fetch_pc = Some(next_req_pc);
+        let fetch_bank = get_bank(next_req_pc);
+        if !SRAM_COLLISIONS || !self.bank_used[fetch_bank] {
+            next_fetched_value = Some(self.read_sram_word(&next_req_pc));
+            next_fetch_pc = Some(next_req_pc);
+            self.bank_used[fetch_bank] = true;
+        }
+        else {
+            next_fetched_value = None;
+            next_fetch_pc = None;
+        }
 
-        self.fetched_value = next_fetched_value;
-        self.fetch_pc = next_fetch_pc;
+        self.fetched_value[lane] = next_fetched_value;
+        self.fetch_pc[lane] = next_fetch_pc;
 
-        self.decoded_instruction = next_decoded;
-
+        self.decoded_instruction[lane] = next_decoded;
+        }
+        self.context_in_progress = self.lane_ctx[0];
+        self.bank_used = [false; SRAM_BANKS];
         self.cycle += 1;
     }
 }

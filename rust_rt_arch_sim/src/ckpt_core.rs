@@ -95,11 +95,24 @@ impl Core {
     pub(crate) fn ckpt_save(&self, r: &mut Rec) {
         r.f("core_id", |p| { p.u32(self.core_id); });
         // pipeline and architectural state
-        r.f("fetch_pc", |p| { p.opt_u64(self.fetch_pc.map(|v| v as u64)); });
-        r.f("fetched_value", |p| { p.opt_u64(self.fetched_value.map(|v| v as u64)); });
-        r.f("decoded", |p| { match &self.decoded_instruction { Some(d) => { p.u8(1).u32(d.raw_instruction).u16(d.pc); } None => { p.u8(0); } } });
+        // lane 0 under the old names (a LANES = 1 checkpoint reads the same as before)
+        r.f("fetch_pc", |p| { p.opt_u64(self.fetch_pc[0].map(|v| v as u64)); });
+        r.f("fetched_value", |p| { p.opt_u64(self.fetched_value[0].map(|v| v as u64)); });
+        r.f("decoded", |p| { match &self.decoded_instruction[0] { Some(d) => { p.u8(1).u32(d.raw_instruction).u16(d.pc); } None => { p.u8(0); } } });
         r.f("context_cnt", |p| { p.usize(self.context_cnt); });
-        r.f("context_in_progress", |p| { p.usize(self.context_in_progress); });
+        r.f("context_in_progress", |p| { p.usize(self.lane_ctx[0]); });
+        // every lane (lane count, then per lane: context, fetch_pc, fetched word, decoded word, pending atomic write-back), owner_exclusive
+        r.f("lanes", |p| {
+            p.u64(LANES as u64);
+            for l in 0..LANES {
+                p.usize(self.lane_ctx[l]);
+                p.opt_u64(self.fetch_pc[l].map(|v| v as u64));
+                p.opt_u64(self.fetched_value[l].map(|v| v as u64));
+                match &self.decoded_instruction[l] { Some(d) => { p.u8(1).u32(d.raw_instruction).u16(d.pc); } None => { p.u8(0); } }
+                p.opt_u64(self.atomic_buffer[l].map(|v| v as u64));
+            }
+            p.u8(self.owner_exclusive as u8);
+        });
         r.f("ctx_ownership", |p| { p.i8(self.ctx_ownership); });
         r.f("fp_accumulation", |p| { p.vu32(&self.fp_accumulation); });
         r.f("register_file", |p| { p.vu32(&self.register_file); });
@@ -146,11 +159,12 @@ impl Core {
 
     /// Restore from a checkpoint record. Fields missing from the record keep the value the freshly built core has.
     pub(crate) fn ckpt_load(&mut self, r: &RecR) {
-        r.g("fetch_pc", |c| self.fetch_pc = c.opt_u64().map(|v| v as u16));
-        r.g("fetched_value", |c| self.fetched_value = c.opt_u64().map(|v| v as u32));
-        r.g("decoded", |c| { self.decoded_instruction = if c.u8() != 0 { let raw = c.u32(); let pc = c.u16(); Some(decode_instruction(raw, pc)) } else { None }; });
+        r.g("fetch_pc", |c| self.fetch_pc[0] = c.opt_u64().map(|v| v as u16));
+        r.g("fetched_value", |c| self.fetched_value[0] = c.opt_u64().map(|v| v as u32));
+        r.g("decoded", |c| { self.decoded_instruction[0] = if c.u8() != 0 { let raw = c.u32(); let pc = c.u16(); Some(decode_instruction(raw, pc)) } else { None }; });
         r.g("context_cnt", |c| self.context_cnt = c.usize());
         r.g("context_in_progress", |c| self.context_in_progress = c.usize());
+        self.lane_ctx[0] = self.context_in_progress;
         r.g("ctx_ownership", |c| self.ctx_ownership = c.i8());
         r.g("fp_accumulation", |c| self.fp_accumulation = c.vu32());
         r.g("register_file", |c| self.register_file = c.vu32());
@@ -200,6 +214,56 @@ impl Core {
             r.g("mbox_last", |c| { for i in 0..16 { d.mbox_last[i] = (c.u16(), c.u16(), c.u32(), c.u64()); } });
         }
         r.g("mailbox_full_reported", |c| { let v = c.vbool(); for (i, x) in v.iter().enumerate().take(self.mailbox_full_reported.len()) { self.mailbox_full_reported[i] = *x; } });
+        self.ckpt_load_lanes(r);
+    }
+
+    /// Lane state: the "lanes" record if its lane count matches LANES; otherwise (a LANES = 1 checkpoint, or another lane count) the
+    /// running context and its pipeline go to their own lane (ctx % LANES), the other lanes start empty on their first context, and
+    /// owner_exclusive is taken as "an owner exists and nothing is runnable" (true from the end of its getowner wait to its setctx).
+    fn ckpt_load_lanes(&mut self, r: &RecR) {
+        let mut done = false;
+        r.g("lanes", |c| {
+            let n = c.u64() as usize;
+            let mut v = Vec::new();
+            for _ in 0..n {
+                let ctx = c.usize();
+                let fpc = c.opt_u64().map(|v| v as u16);
+                let fval = c.opt_u64().map(|v| v as u32);
+                let dec = if c.u8() != 0 { let raw = c.u32(); let pc = c.u16(); Some(decode_instruction(raw, pc)) } else { None };
+                let atom = c.opt_u64().map(|v| v as u16);
+                v.push((ctx, fpc, fval, dec, atom));
+            }
+            let excl = c.u8() != 0;
+            if n == LANES {
+                for (l, (ctx, fpc, fval, dec, atom)) in v.into_iter().enumerate() {
+                    self.lane_ctx[l] = ctx;
+                    self.fetch_pc[l] = fpc;
+                    self.fetched_value[l] = fval;
+                    self.decoded_instruction[l] = dec;
+                    self.atomic_buffer[l] = atom;
+                }
+                self.owner_exclusive = excl;
+                done = true;
+            }
+        });
+        if !done {
+            let c0 = self.context_in_progress;
+            let (fpc, fval, dec) = (self.fetch_pc[0], self.fetched_value[0], self.decoded_instruction[0]);
+            for l in 0..LANES {
+                self.lane_ctx[l] = l;
+                self.fetch_pc[l] = None;
+                self.fetched_value[l] = None;
+                self.decoded_instruction[l] = None;
+                self.atomic_buffer[l] = None;
+            }
+            let l0 = c0 % LANES;
+            self.lane_ctx[l0] = c0;
+            self.fetch_pc[l0] = fpc;
+            self.fetched_value[l0] = fval;
+            self.decoded_instruction[l0] = dec;
+            self.owner_exclusive = self.ctx_ownership >= 0 && !self.runnable.iter().any(|&x| x);
+        }
+        self.context_in_progress = self.lane_ctx[0];
     }
 
     // patch-file helpers (used after a restore, before the run starts)

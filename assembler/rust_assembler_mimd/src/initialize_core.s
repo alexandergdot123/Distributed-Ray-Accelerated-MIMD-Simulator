@@ -132,7 +132,10 @@ num_instructions_branch:
 #AI[350]    .data 3372   # AI [339] (Claude): RAY_ARRAY 0x34F4: (0x34F4 - 0x44) / 4 = 3372 (4th cur_ray_spawned word back, +1; image ends 0x4E3C, node base 0x5000)
 #AI[362]    .data 3375   # AI [350] (Claude): RAY_ARRAY 0x3500: (0x3500 - 0x44) / 4 = 3375 (spawner growth p = (100K - in flight) / 400K, +3; image ends 0x4E48, node base 0x5000)
 #AI[363]    .data 3376   # AI [362] (Claude): RAY_ARRAY 0x3504: (0x3504 - 0x44) / 4 = 3376 (workers enable pipe 32 at start, +1; image ends 0x4E4C, node base 0x5000)
-    .data 3373   # AI [363] (Claude): RAY_ARRAY 0x34F8: (0x34F8 - 0x44) / 4 = 3373 (Y43 growth rule back, -3; image ends 0x4E40, node base 0x5000)
+#AI[364]    .data 3373   # AI [363] (Claude): RAY_ARRAY 0x34F8: (0x34F8 - 0x44) / 4 = 3373 (Y43 growth rule back, -3; image ends 0x4E40, node base 0x5000)
+#AI[366]    .data 3381   # AI [364] (Claude): RAY_ARRAY 0x3518: (0x3518 - 0x44) / 4 = 3381 (one busy ring per stack, posts on the node's home stack, 1/3 look past my own, +8; image ends 0x4E60, node base 0x5000)
+#AI[367]    .data 3387   # AI [366] (Claude): RAY_ARRAY 0x3530: (0x3530 - 0x44) / 4 = 3387 (BR_CNT upkeep + growth below 2500 branch cores, +6; image ends 0x4E78, node base 0x5000)
+    .data 3416   # AI [367] (Claude): RAY_ARRAY 0x35A4: (0x35A4 - 0x44) / 4 = 3416 (home-stack park at 1/4, nearest-first PK_ORDER table, +29; image ends 0x4EF0, node base 0x5000)
 branch_addr_high:
     .data 0   
 branch_addr_low:
@@ -142,7 +145,10 @@ num_instructions_leaf:
 #AI[335]    .data 2567   # AI [333] (Claude): leaf RAY_ARRAY 0x26B8: (0x26B8 - 0x44) / 4 + 106 = 2567 (switchctx runs -> RELAX / RELAX_12 / RELAX_R8; image ends 0x3C74, NODE_ARRAY_TOP 0x4300)
 #AI[337]    .data 2544   # AI [335] (Claude): leaf RAY_ARRAY 0x265C: (0x265C - 0x44) / 4 + 106 = 2544 (unused variables and their stores removed; image ends 0x3ADC, NODE_ARRAY_TOP 0x4300)
 #AI[362]    .data 2551   # AI [337] (Claude): leaf RAY_ARRAY 0x2678: (0x2678 - 0x44) / 4 + 106 = 2551 (final pass on stack 0 cores only, +7; image ends 0x3AF8, NODE_ARRAY_TOP 0x4300)
-    .data 2552   # AI [362] (Claude): leaf RAY_ARRAY 0x267C: (0x267C - 0x44) / 4 + 106 = 2552 (workers enable pipe 32 at start, +1; image ends 0x3AFC, NODE_ARRAY_TOP 0x4300)
+#AI[364]    .data 2552   # AI [362] (Claude): leaf RAY_ARRAY 0x267C: (0x267C - 0x44) / 4 + 106 = 2552 (workers enable pipe 32 at start, +1; image ends 0x3AFC, NODE_ARRAY_TOP 0x4300)
+#AI[366]    .data 2560   # AI [364] (Claude): leaf RAY_ARRAY 0x269C: (0x269C - 0x44) / 4 + 106 = 2560 (one busy ring per stack, posts on the node's home stack, 1/3 look past my own, +8)
+#AI[367]    .data 2566   # AI [366] (Claude): leaf RAY_ARRAY 0x26B4: (0x26B4 - 0x44) / 4 + 106 = 2566 (BR_CNT upkeep, +6)
+    .data 2595   # AI [367] (Claude): leaf RAY_ARRAY 0x2728: (0x2728 - 0x44) / 4 + 106 = 2595 (home-stack park at 1/4, nearest-first PK_ORDER table, +29)
 leaf_addr_high:
     .data 0   
 leaf_addr_low:

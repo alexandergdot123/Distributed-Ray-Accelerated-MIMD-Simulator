@@ -738,6 +738,19 @@ fn listing_label_addr(listing: &str, name: &str) -> u16 {
     0
 }
 
+/// AI [365]: source text of the instruction at `pc` in `listing` ("" if none).
+fn listing_src_at(listing: &str, pc: u16) -> &str {
+    let key = format!("PC = 0x{:08X}", pc);
+    for line in listing.lines() {
+        if line.contains(&key) {
+            if let Some(q) = line.find("line:") {
+                return &line[q + 5..];
+            }
+        }
+    }
+    ""
+}
+
 fn branch_pc_of(pat: &str) -> u16 { listing_pc_of(BRANCH_LISTING, pat) }
 fn leaf_pc_of(pat: &str) -> u16 { listing_pc_of(LEAF_LISTING, pat) }
 fn branch_label_addr(name: &str) -> u16 { listing_label_addr(BRANCH_LISTING, name) }
@@ -770,6 +783,10 @@ struct FwLabels {
     // triangle-hit instructions counted in StackStats (leaf_hits / branch_hits on the INFLIGHT line)
     leaf_hit_pc: u16,   // AI [85]
     branch_hit_pc: u16,
+    // AI [365]: busy-ring counters (BUSYRING, DRAEM_MONITOR=1); 0 = not found in this firmware (BUSYRING off)
+    br_grow_gate_pc: u16,    // branch NL_GROW_POST: lw_d r11, r10, 8 (count of the ring the growth post would go to)
+    br_grow_gate_br_pc: u16, //   bne r11, r14, NL_UNREG right after it (taken = growth blocked: entries waiting there)
+    pk_roll_pcs: [u16; 2],   // [leaf, branch] NL_PK_NEXT 1/3 roll: bgt r10, r12, NL_PK_LOOP (taken = look at the other 7 rings)
 }
 
 impl FwLabels {
@@ -794,7 +811,31 @@ impl FwLabels {
             lf_send_pcs: (leaf_pc_of("sendflit r6, r11"), leaf_pc_of("sendflit r7, r9")),
             leaf_hit_pc: leaf_pc_of("sw r6, r0, 56"),
             branch_hit_pc: branch_pc_of("lw r3, TRIANGLE_ARRAY_HIGH"),
+            br_grow_gate_pc: 0,
+            br_grow_gate_br_pc: 0,
+            pk_roll_pcs: [0, 0],
         }
+        .with_busy_ring_pcs()
+    }
+
+    /// AI [365]: the busy-ring PCs. Each is checked against its listing line; if the firmware does not have them (before [364]),
+    /// they stay 0 and the BUSYRING report is off.
+    fn with_busy_ring_pcs(mut self) -> Self {
+        let j = branch_pc_of("spawners grow at the rate idle cores actually move");
+        let rl = leaf_pc_of("bgt r10, r12, NL_PK_LOOP");
+        let rb = branch_pc_of("bgt r10, r12, NL_PK_LOOP");
+        let ok = j != 0
+            && rl != 0
+            && rb != 0
+            && listing_src_at(BRANCH_LISTING, j + 4).contains("lw_d r11, r10, 8")
+            && listing_src_at(BRANCH_LISTING, j + 8).contains("bne r11, r14, NL_UNREG");
+        if ok {
+            self.br_grow_gate_pc = j + 4;
+            self.br_grow_gate_br_pc = j + 8;
+            self.pk_roll_pcs = [rl, rb];
+        }
+        println!("BUSYRING_PCS gate {:04X} gate_bne {:04X} roll leaf {:04X} branch {:04X}{}", self.br_grow_gate_pc, self.br_grow_gate_br_pc, self.pk_roll_pcs[0], self.pk_roll_pcs[1], if ok { "" } else { " (not found: BUSYRING off)" });
+        self
     }
 }
 
@@ -1320,10 +1361,12 @@ const TILE_QUEUE_LOW: usize = 1_500_000_000; // head +0, tail +4, count +8, one 
 const RAYS_COMPLETED_LOW: usize = 1_500_000_000;
 // windows 1, 3, 5, 7: spawned-ray pool p = window / 2 (head +0, tail +4, count +8, 262144 x 64 B slots from +12)
 const POOL_LOW: usize = 1_520_000_000;
-// idle-tree leaf queues: 32 x 8192 B on the windows of their regions (see idle_leaf_window)
+// busy rings (the old idle-tree leaf queues): AI [364] 8 x 32 KB, one per stack (see busy_ring_window); were 32 x 8192 B
 const IDLE_TREE_LEAF_LOW: usize = 1_600_000_000;
 // read raw from every stack's DRAM at this offset (firmware BR_CNT_LOW + 4 on stack 0 = chip-wide idle cores)
 const IDLE_CNT_OFF: usize = 1_700_000_004;
+// AI [366]: firmware BR_CNT (BR_CNT_LOW on stack 0 = chip-wide branch cores, kept by the firmware's NL_TICK); raw like IDLE_CNT_OFF
+const BR_CNT_OFF: usize = 1_700_000_000;
 // copies in every stack (cores read their own stack's copy)
 const MATH_TABLE_COPY_LOW: usize = 2_000_000_000; // inv sqrt, int to float (+100_000), div (+200_000)
 const BRANCH_IMAGE_COPY_LOW: usize = 2_001_000_000;
@@ -1346,8 +1389,17 @@ fn queue_region_low(window: usize) -> usize {
 const HOT_QUEUE_STACK: [(u32, usize); 3] = [(1798626, 6), (1798627, 2), (1749803, 5)];
 
 /// Window holding idle-tree leaf queue `q` (0-31).
-fn idle_leaf_window(q: usize) -> usize {
-    ((q >> 3) & 1) * 4 + ((q >> 4) & 1) * 2 + ((q >> 2) & 1)
+//AI[364] fn idle_leaf_window(q: usize) -> usize {
+//AI[364]     ((q >> 3) & 1) * 4 + ((q >> 4) & 1) * 2 + ((q >> 2) & 1)
+//AI[364] }
+
+// AI [364] (Alex): firmware busy rings, one per stack. Ring t (bits rx1, ry1, rx2, the old tree order) is on stack
+// 4*ry1 + 2*rx2 + rx1, at IDLE_TREE_LEAF_LOW + t * 32 KB: head(0) tail(4) count(8), then 4096 slots of 4 B from +20.
+const BUSY_RINGS: usize = 8;
+const BUSY_RING_SLOTS: usize = 4096;
+const BUSY_RING_BYTES: usize = 32768;
+fn busy_ring_window(t: usize) -> usize {
+    ((t >> 1) & 1) * 4 + ((t >> 2) & 1) * 2 + (t & 1)
 }
 
 // Frame
@@ -1416,6 +1468,7 @@ fn main() {
     for stack in stacks.iter_mut() {
         stack.stats.leaf_hit_pc = fw.leaf_hit_pc as u32;
         stack.stats.branch_hit_pc = fw.branch_hit_pc as u32;
+        stack.stats.busy.gate_pc = fw.br_grow_gate_pc as u32; // AI [365]
     }
     let queue_dump_list = setup_dram(&mut stacks);
 
@@ -2045,13 +2098,14 @@ fn seed_sequence_rings(stack: &mut Stack, stack_num: usize, queue_dump_list: &[(
             dram_store_word(dram, EMERGENCY_QUEUE_LOW + 12 + 4 * i, (i as u32) << 16);
         }
     }
-    for q in 0..32usize {
-        let st = idle_leaf_window(q);
+    // AI [364] (Alex): one busy ring per stack (was 32, one per 16x16 region), 4096 slots each (was 1024), 32 KB apart
+    for q in 0..BUSY_RINGS {
+        let st = busy_ring_window(q);
         if !hosts(stack_num, st) {
             continue;
         }
-        for i in 0..1024usize {
-            dram_store_word(dram, woff(st) + IDLE_TREE_LEAF_LOW + q * 8192 + 20 + 4 * i, (i as u32) << 16);
+        for i in 0..BUSY_RING_SLOTS {
+            dram_store_word(dram, woff(st) + IDLE_TREE_LEAF_LOW + q * BUSY_RING_BYTES + 20 + 4 * i, (i as u32) << 16);
         }
     }
     for pl in [1usize, 3, 5, 7] {
@@ -2230,6 +2284,7 @@ fn monitor_reports(stack: &Stack, stack_num: usize, cycle: i32, snap: bool, end_
     }
     if (cycle % PCSTAT_EVERY == 0 && cycle > 0) || snap {
         report_pc_counts(stack, stack_num, cycle);
+        report_busy_rings(stack, stack_num, cycle, fw); // AI [365]
     }
     if (cycle % MEMSTAT_EVERY == 0 && cycle > 0) || snap {
         println!("{}", stack.mem.summary(cycle as u64));
@@ -2331,6 +2386,43 @@ fn report_pc_counts(stack: &Stack, stack_num: usize, cycle: i32) {
     keys.sort();
     let parts: Vec<String> = keys.iter().map(|k| format!("{}{:X}={}", if **k >> 16 != 0 { "b" } else { "l" }, **k & 0xFFFF, h[*k])).collect();
     println!("BRTAKEN cycle {} stack {} : {}", cycle, stack_num, parts.join(" "));
+}
+
+/// AI [365] (Alex): BUSYRING, cumulative counts from this stack's cores (DRAEM_MONITOR=1, every PCSTAT_EVERY). Each list has one
+/// number per ring, in the order of the stack the ring lives on (stack 0..7). posts busy / grow = entries published (slot stores;
+/// grow = spawner-growth entries), remote = of those, by cores on another stack; takes = entries claimed (head tickets), remote
+/// likewise; gate = spawner-growth gate reads of that ring's count, blocked = of all gate reads, how many found entries waiting;
+/// look-past = idle cores whose own ring had nothing: how many passed the 1/3 roll and looked at the other 7 rings.
+fn report_busy_rings(stack: &Stack, stack_num: usize, cycle: i32, fw: &FwLabels) {
+    if fw.br_grow_gate_pc == 0 {
+        return;
+    }
+    let b = &stack.stats.busy;
+    let mut by_stack = [0usize; BUSY_RINGS]; // ring t of the ring on stack st
+    for t in 0..BUSY_RINGS {
+        by_stack[busy_ring_window(t)] = t;
+    }
+    let list = |f: &dyn Fn(usize) -> u64| -> String { by_stack.iter().map(|&t| f(t).to_string()).collect::<Vec<_>>().join(",") };
+    let exec = |isb: usize, pc: u16| stack.stats.pc_exec[isb * 4096 + ((pc as usize / 4) & 4095)];
+    let taken = |isb: usize, pc: u16| *stack.stats.br_taken.get(&(((isb as u32) << 16) | pc as u32)).unwrap_or(&0);
+    println!(
+        "BUSYRING cycle {} stack {} | posts busy {} grow {} | remote busy {} grow {} | takes {} remote {} | gate {} blocked {} of {} | look-past leaf {} of {} branch {} of {}",
+        cycle,
+        stack_num,
+        list(&|t| b.post[t][0]),
+        list(&|t| b.post[t][1]),
+        list(&|t| b.post_remote[t][0]),
+        list(&|t| b.post_remote[t][1]),
+        list(&|t| b.take[t]),
+        list(&|t| b.take_remote[t]),
+        list(&|t| b.gate_check[t]),
+        taken(1, fw.br_grow_gate_br_pc),
+        exec(1, fw.br_grow_gate_br_pc),
+        taken(0, fw.pk_roll_pcs[0]),
+        exec(0, fw.pk_roll_pcs[0]),
+        taken(1, fw.pk_roll_pcs[1]),
+        exec(1, fw.pk_roll_pcs[1]),
+    );
 }
 
 /// DRAMPC: the 25 PCs (and target stacks) issuing the most DRAM requests on this stack, cumulative.
@@ -2771,15 +2863,15 @@ fn report_clone_state(stack: &Stack, stack_num: usize, cycle: i32, snap: bool, q
         }
     }
     let mut tree = 0i64;
-    for leaf in 0..32usize {
-        let st = idle_leaf_window(leaf);
+    for q in 0..BUSY_RINGS {
+        let st = busy_ring_window(q);
         if !hosts(stack_num, st) {
             continue;
         }
-        tree += dram_read_word(dram, woff(st) + IDLE_TREE_LEAF_LOW + leaf * 8192 + 8) as i32 as i64;
+        tree += dram_read_word(dram, woff(st) + IDLE_TREE_LEAF_LOW + q * BUSY_RING_BYTES + 8) as i32 as i64;
     }
     BRCORE_N[stack_num].store(stack.cores.iter().filter(|c| is_branch_core(c)).count() as u64, Relaxed);
-    println!("CLONESTAT cycle {} stack {} orphans {} orphan_rays {} orphans_ge128 {} idle_tree {} branch_cores {} idle_cnt {}", cycle, stack_num, on, orays, o128, tree, BRCORE_N.iter().map(|a| a.load(Relaxed)).sum::<u64>(), dram_read_word(dram, IDLE_CNT_OFF) as i32);
+    println!("CLONESTAT cycle {} stack {} orphans {} orphan_rays {} orphans_ge128 {} idle_tree {} branch_cores {} idle_cnt {} br_cnt {}", cycle, stack_num, on, orays, o128, tree, BRCORE_N.iter().map(|a| a.load(Relaxed)).sum::<u64>(), dram_read_word(dram, IDLE_CNT_OFF) as i32, dram_read_word(dram, BR_CNT_OFF) as i32);
     if stack_num == 0 {
         let e = EMERGENCY_QUEUE_LOW;
         let flags = (0..queue_dump_list.len()).filter(|q| dram_read_word(dram, EMERGENCY_FLAGS_LOW + 4 * q) != 0).count();

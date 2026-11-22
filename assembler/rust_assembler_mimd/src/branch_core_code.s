@@ -3095,6 +3095,14 @@ NL_IC_OK:                                # AI (Alex: [231] [233] [244] [246] [28
                                          #   5. working spawner (3+ rays started): post itself on the busy tree below 25K rays in flight, in 1 window of 4, while my
                                          #      region's busy ring is empty ([244b] / Y34). Otherwise unregister.
                                          #   The other busy triggers (3 full pulls / 50K, 3 rejects / 75K) are event-driven (pull path, reject handler).
+    lw r7, 57208                         # AI [366] (Alex): chip-wide branch-core count BR_CNT (BR_CNT_LOW, stack 0), kept in step
+    bne r7, r14, NL_BC_OK, true          #   lazily like IDLE_CNT: SRAM 57208 = 1 while this core is counted (fixed address, not
+    add r7, r14, 1                       #   downloaded, so it survives clone reboots and role changes; the unused vector slot of
+    sw r7, 57208                         #   pipe 30). A branch core counts itself once; the leaf firmware takes it off again.
+    lw r7, BR_CNT_LOW
+    setmembits r14                       # stack 0 (r14 = 0)
+    atomadd_d r8, r7, 1
+NL_BC_OK:
     lw r8, FWD_CNT                       # this window's counters, then start the next window
     lw r5, SPAWN_CNT
     sw r14, FWD_CNT
@@ -3145,7 +3153,21 @@ NL_IC_OK:                                # AI (Alex: [231] [233] [244] [246] [28
     bne r9, r14, RSV_DONE, true          #   an entry of mine is on a busy ring
     add r9, r14, 400
     sub r9, r9, r11                      #   d = 400 - idle
-    blte r9, r12, RSV_DONE, true         #   rand16 >= d (also d <= 0): stay
+#AI[367]    blte r9, r12, RSV_DONE, true         #   rand16 >= d (also d <= 0): stay
+    blte r9, r14, RSV_DONE, true         # AI [367] (Alex): d <= 0: stay (checked first so the shift below sees d > 0)
+    lw r10, RAY_QUEUE_HIGH               # AI [367] (Alex): a core whose node is on its own stack parks with 1/4 the probability
+    sll r10, r10, 1                      #   (d / 4), so the owners that leave first are the ones on other stacks.
+    srl r11, r6, 31                      #   node stack = 2 * high + (low >> 31) (r6 = RAY_QUEUE_LOW)
+    or r10, r10, r11
+    srl r11, r15, 16                     #   my stack = (core >> 12) * 4 + ((core >> 5) & 3) (core = r15 >> 4)
+    sll r11, r11, 2
+    sub r10, r10, r11                    #   node stack - 4 * (core >> 12)
+    srl r11, r15, 9
+    and r11, r11, 3
+    bne r10, r11, RSV_ROLL, true         #   not my stack: full probability
+    srl r9, r9, 2                        #   my stack: d / 4
+RSV_ROLL:
+    blte r9, r12, RSV_DONE, true         #   rand16 >= d: stay
     add r9, r14, CLONE_BUSY              # AI [290] (Alex): take the clone slot like every other CLONE_TGT writer. The park wrote its
     atomadd r9, r9, 1                    #   target without it, over a sweep's (bit 29 | q) or a recruit target, leaking that node's
     bne r9, r14, RSV_DONE, true          #   emergency flag. RESERVE_PARK / CLONE_FAIL give the slot back.
@@ -3179,14 +3201,18 @@ NL_BK_DONE:
 NL_Y1_GROW:                              # working core: a spawner may post itself for growth ([244b], below); anything else is just not idle
     add r10, r14, 2                      # AI [244b]: spawner growth. With the [231] >800-idle ask gone, nothing grew the spawners: Y11 froze
     blte r5, r10, NL_UNREG, false  # at 1,065 branch cores from 1.25M with only ~18K rays in flight (cap 100K) and ~6,500 idle cores.   AI [285] (Alex): hint true -> false (taken 2.6% of 1247088, Y36 6-18M)
-    lw r10, RAYS_IN_FLIGHT_HIGH          #   A working spawner (3+ rays started this window, r5 = SPAWN_CNT) posts itself on the busy tree
-    setmembits r10                       #   while rays in flight are below INFLIGHT_CAP. CLONE_REQUEST still applies rule 2 (no post
-    lw r10, RAYS_IN_FLIGHT_LOW           #   with 8+ contexts stuck pushing) and the per-core cooldown.
+#AI[366]    lw r10, RAYS_IN_FLIGHT_HIGH          #   A working spawner (3+ rays started this window, r5 = SPAWN_CNT) posts itself on the busy tree
+#AI[366]    setmembits r10                       #   while rays in flight are below INFLIGHT_CAP. CLONE_REQUEST still applies rule 2 (no post
+#AI[366]    lw r10, RAYS_IN_FLIGHT_LOW           #   with 8+ contexts stuck pushing) and the per-core cooldown.
+#AI[366]    lw_d r10, r10, 0
+    lw r10, BR_CNT_LOW                   # AI [366] (Alex): grow toward a branch-core target instead of a rays-in-flight one:
+    setmembits r14                       #   r10 = branch cores chip-wide (BR_CNT, stack 0; was rays in flight)
     lw_d r10, r10, 0
 NL_GROW_OK:                              # AI [363] (Alex): Y43 growth rule back (grow only below 25K rays in flight, 1 window in 4); the [350]/[355] p = (100K - f) / 1M rule commented out
 #AI[363]NL_GROW_OK:                              # AI [355] (Alex): post with p = (100K - rays in flight) / 1M = 1/10 * (100K - f) / 100K per window
 #AI[355]NL_GROW_OK:                              # AI [350] (Alex): post with p = (100K - rays in flight) / 400K = 1/4 * (100K - f) / 100K per window
-    add r11, r14, 25000                  # AI [Y34] (Alex): Y16r ramp restored ([276] removed): grow only below 25K rays in flight ([259])
+#AI[366]    add r11, r14, 25000                  # AI [Y34] (Alex): Y16r ramp restored ([276] removed): grow only below 25K rays in flight ([259])
+    add r11, r14, 2500                   # AI [366] (Alex): grow only below 2500 branch cores (was 25K rays in flight), still 1 window in 4
     blte r11, r10, NL_UNREG, true
     and r11, r12, 3                      #   and in 1 window of 4 ([244i])
     bne r11, r14, NL_UNREG, true
@@ -3200,7 +3226,8 @@ NL_GROW_OK:                              # AI [363] (Alex): Y43 growth rule back
 #AI[363]    srl r10, r10, 10
 #AI[363]    blte r10, r12, NL_UNREG, true        #   post only when rand16 < r10
 NL_GROW_POST:
-    jmp r13, MY_IDLE_LEAF                #   and only while my region's busy ring is empty (nobody is waiting to be taken there), so the
+#AI[364]    jmp r13, MY_IDLE_LEAF                #   and only while my region's busy ring is empty (nobody is waiting to be taken there), so the
+    jmp r13, NODE_RING                   # AI [364] (Alex): the ring this growth post would go to (my node's home stack)
     jmp r13, IDLE_LEAF_ADDR              #   spawners grow at the rate idle cores actually move and leave no stale entries behind.
     lw_d r11, r10, 8
     bne r11, r14, NL_UNREG, true
@@ -3236,12 +3263,16 @@ NL_PK_START:                             # AI [244] (Alex): busy tree. An idle c
     atomadd r4, r4, 1                    #   of that core's node (recruit target with no reply, bit 27; the busy core is the NoC donor).
     bne r4, r14, NL_RET, false  # the clone slot is taken (an emergency claim): look again next window   AI [285] (Alex): hint true -> false (taken 0.0% of 102, Y36 6-18M)
     jmp r13, MY_IDLE_LEAF                # r9 = my region's ring (uses r10-r12)
-    add r5, r9, 0
+#AI[367]    add r5, r9, 0
+    sll r5, r9, 3                        # AI [367] (Alex): r5 = my ring t * 8 = my row of PK_ORDER
     and r4, r4, 0                        # k
 NL_PK_LOOP:                              # ring (mine XOR k), k = 0..31: own region, then the sibling subtree at each level up
-    add r10, r14, 32
+#AI[364]    add r10, r14, 32
+    add r10, r14, 8                      # AI [364] (Alex): one ring per stack: k = 0..7 (mine XOR k, same tree order as before)
     beq r4, r10, NL_PK_NONE, false
-    xor r9, r4, r5
+#AI[367]    xor r9, r4, r5
+    add r9, r4, r5                       # AI [367] (Alex): k-th nearest ring to my stack by stack-network hops (exact mesh
+    lbu r9, r9, PK_ORDER                 #   distance; mine XOR k put some 1-hop stacks after 2-hop ones)
     jmp r13, IDLE_LEAF_ADDR              # membits + r10 = ring base
     lw_d r11, r10, 8                     # busy entries waiting there
     blte r11, r14, NL_PK_NEXT, true
@@ -3256,7 +3287,8 @@ NL_PK_CLAIM:
     add r9, r9, 1
     sll r9, r9, 16
     srl r9, r9, 16
-    and r11, r11, 0xFFF
+#AI[364]    and r11, r11, 0xFFF
+    and r11, r11, 0x3FFF                 # AI [364]: 4096 slots of 4 B
     add r11, r11, r10
     add r11, r11, 20                     # slot
 NL_PK_WAIT:
@@ -3268,7 +3300,8 @@ NL_PK_WAIT:
     beq r15, r15, NL_PK_WAIT, true
 NL_PK_READY:
     lhu_d r12, r11, 0                    # busy core id
-    add r9, r9, 1023                     # free the entry for the next lap: seq = s + 1024
+#AI[364]    add r9, r9, 1023                     # free the entry for the next lap: seq = s + 1024
+    add r9, r9, 4095                     # AI [364]: free the entry for the next lap: seq = s + 4096
     sh_d r9, r11, 2
     srl r11, r12, 15                     # AI [249]: bit 15 = a spawner-growth entry (its node has no backlog by design)
     and r12, r12, 0x1FFF
@@ -3308,7 +3341,18 @@ NL_PK_GO:
     beq r15, r15, NL_RET, true
 NL_PK_NEXT:
     add r4, r4, 1
-    beq r15, r15, NL_PK_LOOP, true
+#AI[364]    beq r15, r15, NL_PK_LOOP, true
+    add r10, r14, 1                      # AI [364] (Alex): my own stack's ring had nothing to take: look at the other 7
+    bne r4, r10, NL_PK_LOOP, true        #   stacks' rings only with p = 1/3 (once per look, rand12 < 1365); otherwise wait for
+    getclk r12                           #   the next window. rand12 as in the pull-post rule: (clk ^ (r15 << 7)), ^= >> 11
+    sll r13, r15, 7
+    xor r12, r12, r13
+    srl r13, r12, 11
+    xor r12, r12, r13
+    and r12, r12, 0xFFF
+    add r10, r14, 1365
+    bgt r10, r12, NL_PK_LOOP, true
+    beq r15, r15, NL_PK_NONE, true
 NL_PK_NONE:
     sw r14, CLONE_BUSY                   # nothing to take: free the clone slot, stay idle, look again next window
     beq r15, r15, NL_RET, true
@@ -3370,10 +3414,12 @@ CLONE_REQUEST:
     lw r11, CLONE_REQ_COOLDOWN
     add r12, r12, r11
     sw r12, CLONE_NEXT_REQ
-    jmp r13, MY_IDLE_LEAF                # r9 = my region's ring (uses r10-r12)
+#AI[364]    jmp r13, MY_IDLE_LEAF                # r9 = my region's ring (uses r10-r12)
+    jmp r13, NODE_RING                   # AI [364] (Alex): r9 = the busy ring on my node's home stack (its ray queue's stack; uses r10-r12)
     jmp r13, IDLE_LEAF_ADDR              # membits + r10 = ring base
     lw_d r11, r10, 8
-    add r12, r14, 768
+#AI[364]    add r12, r14, 768
+    add r12, r14, 3072                   # AI [364]: rings 4x bigger (4096 entries)
     bgt r11, r12, CLONE_REQ_RET, false  # ring nearly full (nobody is taking entries): skip   AI [285] (Alex): hint true -> false (taken 0.0% of 18668, Y36 6-18M)
     setmembits r14                       # AI [278] (Alex): one outstanding post per core: POSTED[me] (stack 0, + core*4)
     srl r9, r15, 4
@@ -3384,14 +3430,16 @@ CLONE_REQUEST:
     bne r10, r14, CLONE_REQ_RET, false  # an entry of mine is still on a ring: no post   AI [285] (Alex): hint true -> false (taken 0.0% of 18668, Y36 6-18M)
     add r10, r14, 1
     sw_d r10, r9, 0                      #   set before publishing, so the taker's clear always lands after it
-    jmp r13, MY_IDLE_LEAF                #   back to my ring: r9 = ring (uses r10-r12)
+#AI[364]    jmp r13, MY_IDLE_LEAF                #   back to my ring: r9 = ring (uses r10-r12)
+    jmp r13, NODE_RING                   # AI [364]: back to my node's home-stack ring
     jmp r13, IDLE_LEAF_ADDR              #   membits + r10 = ring base
     add r9, r10, 4
     atomadd_d r11, r9, 4                 # tail ticket
     srl r12, r11, 2
     sll r12, r12, 16
     srl r12, r12, 16                     # s
-    and r11, r11, 0xFFF
+#AI[364]    and r11, r11, 0xFFF
+    and r11, r11, 0x3FFF                 # AI [364]: 4096 slots of 4 B
     add r11, r11, r10
     add r11, r11, 20                     # my slot
 CR_POST_WAIT:
@@ -3433,41 +3481,93 @@ CLONE_REQ_RET2:
 #AI[197]     sll r10, r10, 31                     # bit 31 = sx & 1
 #AI[197]     lw r11, BR_CNT_LOW
 #AI[197]     or r10, r10, r11
-MY_IDLE_LEAF:                            # AI [162]: link r13. r9 = my 16x16 region's idle-tree leaf (bits rx0 ry0 rx1 ry1 rx2). Uses r10-r12.
-    srl r9, r15, 4                       # core id = y * 128 + x
-    and r10, r9, 127
-    srl r10, r10, 4                      # rx = x >> 4 (0-7)
-    srl r11, r9, 11                      # ry = y >> 4 (0-3)
-    and r9, r10, 1
-    and r12, r11, 1
-    sll r12, r12, 1
-    or r9, r9, r12
-    and r12, r10, 2
-    sll r12, r12, 1
-    or r9, r9, r12
-    and r12, r11, 2
-    sll r12, r12, 2
-    or r9, r9, r12
-    and r12, r10, 4
-    sll r12, r12, 2
-    or r9, r9, r12
-    jmp r15, r13
-IDLE_LEAF_ADDR:                          # AI [162]: link r13. r9 = leaf -> membits + r10 = its queue base. Uses r11-r12.
-    srl r10, r9, 3                       #   the queue lives on its region's stack: 4*ry1 + 2*rx2 + rx1
-    and r10, r10, 1
+#AI[364]MY_IDLE_LEAF:                            # AI [162]: link r13. r9 = my 16x16 region's idle-tree leaf (bits rx0 ry0 rx1 ry1 rx2). Uses r10-r12.
+#AI[364]    srl r9, r15, 4                       # core id = y * 128 + x
+#AI[364]    and r10, r9, 127
+#AI[364]    srl r10, r10, 4                      # rx = x >> 4 (0-7)
+#AI[364]    srl r11, r9, 11                      # ry = y >> 4 (0-3)
+#AI[364]    and r9, r10, 1
+#AI[364]    and r12, r11, 1
+#AI[364]    sll r12, r12, 1
+#AI[364]    or r9, r9, r12
+#AI[364]    and r12, r10, 2
+#AI[364]    sll r12, r12, 1
+#AI[364]    or r9, r9, r12
+#AI[364]    and r12, r11, 2
+#AI[364]    sll r12, r12, 2
+#AI[364]    or r9, r9, r12
+#AI[364]    and r12, r10, 4
+#AI[364]    sll r12, r12, 2
+#AI[364]    or r9, r9, r12
+#AI[364]    jmp r15, r13
+MY_IDLE_LEAF:                            # AI [364] (Alex): link r13. r9 = my own stack's busy ring t (one ring per stack). Uses r10-r11.
+    srl r9, r15, 4                       #   t bits (rx1, ry1, rx2) in the old tree order, so mine XOR k is nearest-first as before
+    and r10, r9, 127                     #   x
+    srl r11, r9, 12                      #   ry1 = y >> 5 (core id = y * 128 + x)
+    srl r10, r10, 5                      #   x >> 5 = rx1 + 2 * rx2
+    and r9, r10, 1                       #   t bit 0 = rx1
+    sll r11, r11, 1
+    or r9, r9, r11                       #   t bit 1 = ry1
+    and r10, r10, 2
     sll r10, r10, 1
-    srl r11, r9, 4
-    and r11, r11, 1
-    or r10, r10, r11                     # high = stack >> 1 = 2*ry1 + rx2
-    setmembits r10
+    or r9, r9, r10                       #   t bit 2 = rx2
+    jmp r15, r13
+#AI[364]IDLE_LEAF_ADDR:                          # AI [162]: link r13. r9 = leaf -> membits + r10 = its queue base. Uses r11-r12.
+#AI[364]    srl r10, r9, 3                       #   the queue lives on its region's stack: 4*ry1 + 2*rx2 + rx1
+#AI[364]    and r10, r10, 1
+#AI[364]    sll r10, r10, 1
+#AI[364]    srl r11, r9, 4
+#AI[364]    and r11, r11, 1
+#AI[364]    or r10, r10, r11                     # high = stack >> 1 = 2*ry1 + rx2
+#AI[364]    setmembits r10
+#AI[364]    srl r11, r9, 2
+#AI[364]    and r11, r11, 1
+#AI[364]    sll r11, r11, 31                     # bit 31 = stack & 1 = rx1
+#AI[364]    lw r10, IDLE_TREE_BASE
+#AI[364]    or r10, r10, r11
+#AI[364]    sll r12, r9, 13                      # 8 KB per leaf queue
+#AI[364]    add r10, r10, r12
+#AI[364]    jmp r15, r13
+IDLE_LEAF_ADDR:                          # AI [364] (Alex): link r13. r9 = ring t -> membits + r10 = its base. Uses r11-r12.
+    and r10, r9, 2                       #   ring t lives on stack 4*ry1 + 2*rx2 + rx1 (t bits: rx1, ry1, rx2)
     srl r11, r9, 2
-    and r11, r11, 1
-    sll r11, r11, 31                     # bit 31 = stack & 1 = rx1
+    or r10, r10, r11                     #   high = stack >> 1 = 2*ry1 + rx2
+    setmembits r10
+    and r11, r9, 1
+    sll r11, r11, 31                     #   bit 31 = stack & 1 = rx1
     lw r10, IDLE_TREE_BASE
     or r10, r10, r11
-    sll r12, r9, 13                      # 8 KB per leaf queue
+    sll r12, r9, 15                      #   32 KB per ring (20 B header + 4096 slots of 4 B)
     add r10, r10, r12
     jmp r15, r13
+NODE_RING:                               # AI [364] (Alex): link r13. r9 = ring t of my node's home stack (its DRAM ray queue: stack =
+    lw r10, RAY_QUEUE_HIGH               #   2 * high + (low >> 31) = 4*ry1 + 2*rx2 + rx1). Uses r10-r11.
+    lw r11, RAY_QUEUE_LOW
+    srl r9, r11, 31                      #   t bit 0 = rx1 = stack & 1
+    and r11, r10, 2                      #   t bit 1 = ry1 = stack >> 2
+    or r9, r9, r11
+    and r10, r10, 1
+    sll r10, r10, 2                      #   t bit 2 = rx2 = (stack >> 1) & 1
+    or r9, r9, r10
+    jmp r15, r13
+PK_ORDER:                                # AI [367] (Alex): busy-ring scan order, row t (my ring) = the 8 rings by stack-network hops
+                                         #   from ring t's stack (4 x 2 mesh, stack = 4y + x; ties: smaller t XOR u first), 1 byte each.
+.data 50462976   # ring 0: 0 1 2 3 (stacks 0 1 4 5, hops 0 1 1 2)
+.data 117835012   # ring 0: 4 5 6 7 (stacks 2 3 6 7, hops 2 3 3 4)
+.data 67305473   # ring 1: 1 0 3 4 (stacks 1 0 5 2, hops 0 1 1 1)
+.data 117835010   # ring 1: 2 5 6 7 (stacks 4 3 6 7, hops 2 2 2 3)
+.data 16777986   # ring 2: 2 3 0 1 (stacks 4 5 0 1, hops 0 1 1 2)
+.data 84150022   # ring 2: 6 7 4 5 (stacks 6 7 2 3, hops 2 3 3 4)
+.data 100729347   # ring 3: 3 2 1 6 (stacks 5 4 1 6, hops 0 1 1 1)
+.data 84150016   # ring 3: 0 7 4 5 (stacks 0 7 2 3, hops 2 2 2 3)
+.data 17171716   # ring 4: 4 5 6 1 (stacks 2 3 6 1, hops 0 1 1 1)
+.data 33751047   # ring 4: 7 0 3 2 (stacks 7 0 5 4, hops 2 2 2 3)
+.data 101123077   # ring 5: 5 4 7 6 (stacks 3 2 7 6, hops 0 1 1 2)
+.data 33751041   # ring 5: 1 0 3 2 (stacks 1 0 5 4, hops 2 3 3 4)
+.data 50595590   # ring 6: 6 7 4 3 (stacks 6 7 2 5, hops 0 1 1 1)
+.data 66053   # ring 6: 5 2 1 0 (stacks 3 4 1 0, hops 2 2 2 3)
+.data 67438087   # ring 7: 7 6 5 4 (stacks 7 6 3 2, hops 0 1 1 2)
+.data 66051   # ring 7: 3 2 1 0 (stacks 5 4 1 0, hops 2 3 3 4)
 RECRUIT_NACK_SEND:                       # AI [162]: link r13. r7 = requester core*16 + ctx in its low 17 bits. Uses r9-r10.
     srl r9, r7, 27                       # AI [244]: bit 27 = busy-tree pick: nobody to NACK
     and r9, r9, 1
