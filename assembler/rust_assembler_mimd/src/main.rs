@@ -344,7 +344,13 @@ fn assemble_instruction(
             return vec![instr];
         }
         56 => {
-            if args.len() != 0 { panic!("switchctx expects no args"); }
+            if args.len() == 0 {
+                set_imm(&mut instr, 0);
+            } else {
+                set_imm(&mut instr, parse_imm_or_label(args[0], labels));
+                set_imm1(&mut instr, 1);
+            }
+            if args.len() > 1 { panic!("switchctx expects zero or one argument"); }
             return vec![instr];
         }
         _ => {}

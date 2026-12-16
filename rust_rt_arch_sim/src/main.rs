@@ -2262,6 +2262,7 @@ fn stack_reports(stack: &Stack, stack_num: usize, cycle: i32, snap: bool, end_cy
     let fw = &sh.fw;
     if (cycle % PCSTAT_EVERY == 0 && cycle > 0) || snap {
         report_ready_ctx(stack, stack_num, cycle, snap); // DRAEM_READY_HIST
+        report_reg_ready(stack, stack_num, cycle); // AI [374] DRAEM_MONITOR
     }
     if sh.settings.monitor {
         monitor_reports(stack, stack_num, cycle, snap, end_cycle, sh);
@@ -2285,6 +2286,7 @@ fn monitor_reports(stack: &Stack, stack_num: usize, cycle: i32, snap: bool, end_
     if (cycle % PCSTAT_EVERY == 0 && cycle > 0) || snap {
         report_pc_counts(stack, stack_num, cycle);
         report_busy_rings(stack, stack_num, cycle, fw); // AI [365]
+        report_sram(stack, stack_num, cycle); // AI [383]
     }
     if (cycle % MEMSTAT_EVERY == 0 && cycle > 0) || snap {
         println!("{}", stack.mem.summary(cycle as u64));
@@ -2374,6 +2376,39 @@ fn report_ready_ctx(stack: &Stack, stack_num: usize, cycle: i32, snap: bool) {
         }).collect();
         println!("READYCORE stack {} : {}", stack_num, parts.join(" "));
     }
+}
+
+/// AI [374] (DRAEM_MONITOR): cumulative histogram over this stack's cores of how many schedulable worker contexts (0-14) have every register
+/// ready (nothing in flight), same format as READYCTX.
+fn report_reg_ready(stack: &Stack, stack_num: usize, cycle: i32) {
+    if !stack.cores.iter().any(|c| c.reg_ready_hist().is_some()) {
+        return;
+    }
+    let mut h = [0u64; 16];
+    for core in stack.cores.iter() {
+        if let Some(c) = core.reg_ready_hist() {
+            for (i, v) in c.iter().enumerate() {
+                h[i] += v;
+            }
+        }
+    }
+    let tot: u64 = h.iter().sum::<u64>().max(1);
+    let avg = h.iter().enumerate().map(|(i, v)| i as u64 * v).sum::<u64>() as f64 / tot as f64;
+    println!("REGREADY cycle {} stack {} avg {:.2} none {:.1}% hist {}", cycle, stack_num, avg, 100.0 * h[0] as f64 / tot as f64, h.iter().map(|v| format!("{:.1}", 100.0 * *v as f64 / tot as f64)).collect::<Vec<_>>().join(" "));
+}
+
+/// AI [383] (DRAEM_MONITOR): SRAM bank collisions and structural stalls over this stack's cores, cumulative, as counts and per core-cycle:
+/// fetch bubbles (a fetch that lost its bank), execute bank stalls (a load / store / atomic add held for a busy bank), atomic write-back
+/// stalls, FP / DRAM / NoC-send per-cycle-limit stalls, and decode squashes.
+fn report_sram(stack: &Stack, stack_num: usize, cycle: i32) {
+    let (mut fb, mut es, mut at, mut st, mut sq) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for core in stack.cores.iter() {
+        let (a, b, c, d) = core.sram_stats();
+        fb += a; es += b; at += c; st += d; sq += core.decode_squashes();
+    }
+    let cc = (stack.cores.len() as f64 * cycle as f64).max(1.0);
+    println!("SRAMSTAT cycle {} stack {} fetch_bubbles {} ({:.4}/core-cyc) exec_bank_stalls {} ({:.4}) atomic_wb_stalls {} ({:.5}) limit_stalls {} ({:.5}) decode_squashes {} ({:.5})",
+        cycle, stack_num, fb, fb as f64 / cc, es, es as f64 / cc, at, at as f64 / cc, st, st as f64 / cc, sq, sq as f64 / cc);
 }
 
 /// PCEXEC (instructions executed per PC) and BRTAKEN (taken conditional branches per PC), cumulative, this stack's cores.

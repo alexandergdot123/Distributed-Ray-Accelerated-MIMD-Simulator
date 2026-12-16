@@ -23,7 +23,7 @@ pub const REGS_PER_CONTEXT: usize = 16;
 pub const FP_PIPE_STAGES: usize = 4; // cycles from an FP instruction's issue to its result
 pub const DIV_LATENCY: usize = 32; // cycles for a sequential integer divider
 pub const SRAM_SIZE: usize = 56 * 1024; // Per-core SRAM. The interrupt vectors are the top 256 bytes (SRAM_SIZE - 256). Largest images: branch ~53.7 KB, leaf ~49.9 KB.
-pub const SRAM_COLLISIONS: bool = false;
+pub const SRAM_COLLISIONS: bool = true; // AI Y75: on
 pub const SRAM_BANKS: usize = 8;
 pub const LANES: usize = 1; // issue lanes per core; lane i runs only the contexts with ctx % LANES == i (its bank of the register file)
 pub const FP_ISSUE_PER_CYCLE: usize = 1; // FP-unit instructions (Mul and the FP ops) a core can issue per cycle, over all lanes
@@ -1191,7 +1191,12 @@ pub struct Core {
     dram_pending: Vec<LongDramOp>, // AI [128]: DRAM replies received but not yet due
     context_in_progress: usize, // context of the lane tick() is working on (between ticks: lane 0's, = lane_ctx[0])
     lane_ctx: [usize; LANES],   // context each lane is running (lane_ctx[l] % LANES == l)
+    sleep_until: [u64; CTX_CNT], // AI [376]: `switchctx N` (N > 0): context c is not run before cycle sleep_until[c]
     owner_exclusive: bool,      // a getowner owner got past its wait: until relinquish, only the owner may run (LANES > 1)
+    sram_fetch_blocked: u64,    // AI [383] (DRAEM_MONITOR): lane-cycles whose fetch lost its SRAM bank (fetch bubble)
+    sram_exec_stalls: u64,      // AI [383]: lane-cycles a load / store / atomic add waited in execute for a busy bank
+    sram_atomic_stalls: u64,    // AI [383]: lane-cycles an atomic add's write-back (the cycle after) found its bank busy
+    struct_stalls: u64,         // AI [383]: lane-cycles stalled in execute on the per-cycle FP / DRAM / NoC-send limits
     decode_squashes: u64,       // decoded instructions squashed for going over a per-cycle FP / DRAM / NoC-send limit
     register_file: Vec<u32>,
     register_ready: Vec<bool>,
@@ -1210,6 +1215,7 @@ pub struct Core {
     mailbox_congestion: Vec<usize>,
     core_busy: Vec<usize>,
     monitor: bool, // DRAEM_MONITOR=1: keep the NoC / no-issue epoch counts and the StackStats per-PC counts
+    reg_ready_hist: Option<[u64; 16]>, // AI [374] DRAEM_MONITOR=1: samples (every READY_SAMPLE cycles) by how many schedulable worker contexts (0-14) have every register ready (r0-r14: no DRAM / div / FP result in flight); None = off
     ready_hist: Option<[u64; 16]>, // DRAEM_READY_HIST=1: samples (every READY_SAMPLE cycles) by how many worker contexts (0-14) could issue; None = off
     dram_bytes_read_close: usize,
     dram_bytes_read_far: usize,
@@ -1344,7 +1350,12 @@ impl Core {
             context_in_progress: 0,
             lane_ctx: std::array::from_fn(|l| l),
             owner_exclusive: false,
+            sleep_until: [0; CTX_CNT],
             decode_squashes: 0,
+            sram_fetch_blocked: 0,
+            sram_exec_stalls: 0,
+            sram_atomic_stalls: 0,
+            struct_stalls: 0,
             fp_accumulation: vec![(0.0f32).to_bits(); CTX_CNT],
             register_file: regfile,
             register_ready: vec![true; CTX_CNT * REGS_PER_CONTEXT],
@@ -1405,6 +1416,7 @@ impl Core {
             core_busy: vec![],
             monitor: monitor_enabled(),
             ready_hist: if ready_hist_enabled() { Some([0; 16]) } else { None },
+            reg_ready_hist: if monitor_enabled() { Some([0; 16]) } else { None },
             bank_used: [false; SRAM_BANKS],
             atomic_buffer: [None; LANES],
         }
@@ -1755,6 +1767,8 @@ impl Core {
     }
     pub fn debug_membits(&self, ctx: usize) -> u32 { self.memory_bits[ctx] }
     pub fn decode_squashes(&self) -> u64 { self.decode_squashes }
+    /// AI [383] (DRAEM_MONITOR): (fetch bubbles, execute bank stalls, atomic write-back stalls, FP / DRAM / NoC limit stalls), cumulative.
+    pub fn sram_stats(&self) -> (u64, u64, u64, u64) { (self.sram_fetch_blocked, self.sram_exec_stalls, self.sram_atomic_stalls, self.struct_stalls) }
     pub fn debug_reg(&self, ctx: usize, r: usize) -> u32 { self.register_file[ctx * REGS_PER_CONTEXT + r] }
     /// (ctx_ownership, per-context pcs, runnable flags, branch-image flag from the SRAM header word at 0x38), for end-of-run dumps.
     pub fn debug_state(&self) -> (i8, Vec<u16>, Vec<bool>, u32) {
@@ -1876,6 +1890,9 @@ impl Core {
     /// Could context c issue its next instruction this cycle (for ready_hist)? Schedulable (runnable, or the running / owning context), and the
     /// operands (and, as the issue logic requires, the destination for WAW) are ready. A context spinning in a poll loop counts.
     fn ctx_can_issue(&self, c: usize) -> bool {
+        if self.asleep(c) {
+            return false; // AI [376]: asleep after `switchctx N`
+        }
         // runnable is cleared for a getowner owner and is still false for context 0 during boot, yet both run: count them too
         if !(self.runnable[c] || self.lane_ctx.contains(&c) || self.ctx_ownership == c as i8) {
             return false;
@@ -1917,6 +1934,20 @@ impl Core {
         for f in self.noc_recv_fifo.iter() { mix(f.len() as u64); }
         mix(self.context_in_progress as u64);
         h
+    }
+    /// AI [374]: context c is schedulable (as in ctx_can_issue) and none of r0-r14 waits on a DRAM / div / FP result (r15 is the read-only id).
+    fn ctx_regs_all_ready(&self, c: usize) -> bool {
+        if self.asleep(c) {
+            return false; // AI [376]: asleep after `switchctx N`
+        }
+        if !(self.runnable[c] || self.lane_ctx.contains(&c) || self.ctx_ownership == c as i8) {
+            return false;
+        }
+        let b = c * REGS_PER_CONTEXT;
+        (0..REGS_PER_CONTEXT - 1).all(|r| self.register_ready[b + r])
+    }
+    pub fn reg_ready_hist(&self) -> Option<&[u64; 16]> {
+        self.reg_ready_hist.as_ref()
     }
     pub fn ready_hist(&self) -> Option<&[u64; 16]> {
         self.ready_hist.as_ref()
@@ -1978,24 +2009,59 @@ impl Core {
 
     /// FP-unit instruction (counts against FP_ISSUE_PER_CYCLE): the FP ops and Mul, which runs in the FP pipe.
     fn uses_fp_unit(op: Operation) -> bool {
-        matches!(op, Operation::Mul | Operation::FPAdd | Operation::FPMul | Operation::FPSub | Operation::FPMac | Operation::FPEQ
-            | Operation::FPLT | Operation::FPStoreAccumulator | Operation::FPMinMax)
+        match op {
+            Operation::Mul
+            | Operation::FPAdd
+            | Operation::FPMul
+            | Operation::FPSub
+            | Operation::FPMac
+            | Operation::FPEQ
+            | Operation::FPLT
+            | Operation::FPStoreAccumulator
+            | Operation::FPMinMax => true,
+            _ => false,
+        }
     }
     /// DRAM request (counts against MEM_ISSUE_PER_CYCLE).
     fn uses_mem_port(op: Operation) -> bool {
-        matches!(op, Operation::ReadSignedByteDram | Operation::ReadUnsignedByteDram | Operation::ReadSignedHalfDram
-            | Operation::ReadUnsignedHalfDram | Operation::ReadWordDram | Operation::StoreWordDram | Operation::StoreHalfDram
-            | Operation::StoreByteDram | Operation::AtomicAddDram)
+        match op {
+            Operation::ReadSignedByteDram
+            | Operation::ReadUnsignedByteDram
+            | Operation::ReadSignedHalfDram
+            | Operation::ReadUnsignedHalfDram
+            | Operation::ReadWordDram
+            | Operation::StoreWordDram
+            | Operation::StoreHalfDram
+            | Operation::StoreByteDram
+            | Operation::AtomicAddDram => true,
+            _ => false,
+        }
     }
     /// NoC send (counts against NOC_SEND_PER_CYCLE).
     fn uses_noc_send(op: Operation) -> bool {
-        matches!(op, Operation::SendFlit)
+        match op {
+            Operation::SendFlit => true,
+            _ => false,
+        }
     }
     /// The running context of the current lane (context_in_progress) may not run now: another context owns the core and this one
     /// is not runnable, or the owner got past getowner (owner_exclusive). Never true with LANES == 1 (one lane: the old schedule).
+    // AI [389] (Alex): [382]'s wake-on-interrupt restored ([387] had removed it). The end-of-frame freeze it caused is fixed in the
+    //   firmware by the [388] mailbox gates; without the wake, Y74's sleeping leaf owners let their queues fill and ~22K branch
+    //   contexts waited on full DRAM queues (51-55M dip).
+    /// AI [382]: context c has an enabled interrupt waiting (a non-empty mailbox it has interrupts on), as Yield tests it.
+    fn irq_pending(&self, c: usize) -> bool {
+        self.noc_recv_fifo.iter().enumerate().any(|(i, f)| !f.is_empty() && self.interrupt_enable[c][i])
+    }
+    /// AI [376] / [382]: context c sleeps after `switchctx N` until sleep_until[c], or until one of its enabled interrupts is waiting
+    /// (then it resumes after its switchctx; the next yield serves the interrupt).
+    fn asleep(&self, c: usize) -> bool {
+        self.sleep_until[c] > self.cycle && !self.irq_pending(c)
+    }
     fn lane_blocked(&self) -> bool {
         let c = self.context_in_progress;
-        LANES > 1 && self.ctx_ownership >= 0 && self.ctx_ownership as usize != c && (self.owner_exclusive || !self.runnable[c])
+        (LANES > 1 && self.ctx_ownership >= 0 && self.ctx_ownership as usize != c && (self.owner_exclusive || !self.runnable[c]))
+            || self.asleep(c) // AI [376]: asleep after `switchctx N` (AI [382] / [389]: an enabled interrupt wakes it)
     }
     /// Context switch on `lane` (context_in_progress = its running context): the next runnable context this lane owns
     /// (ctx % LANES == lane), round robin after the current one. None: stay (no owner), the owner (if this lane owns it), or stay
@@ -2007,7 +2073,7 @@ impl Core {
         let mut next_ctx = None;
         for k in 1..n {
             let c = lane + ((pos + k) % n) * LANES;
-            if self.runnable[c] && !(LANES > 1 && self.owner_exclusive && self.ctx_ownership != c as i8) {
+            if self.runnable[c] && !(LANES > 1 && self.owner_exclusive && self.ctx_ownership != c as i8) && !self.asleep(c) {
                 next_ctx = Some(c);
                 break;
             }
@@ -2070,6 +2136,7 @@ impl Core {
                 Some(addr) => {
                     if SRAM_COLLISIONS && self.bank_used[get_bank(addr)] {
                         stall[lane] = true;
+                        if self.monitor { self.sram_atomic_stalls += 1; } // AI [383]
                     }
                     else {
                         self.bank_used[get_bank(addr)] = true;
@@ -2120,6 +2187,10 @@ impl Core {
         if self.ready_hist.is_some() && self.cycle % READY_SAMPLE == 0 { // how many worker contexts could issue (context 15, the interrupt loop, left out)
             let n = (0..15).filter(|&c| self.ctx_can_issue(c)).count();
             if let Some(h) = self.ready_hist.as_mut() { h[n] += 1; }
+        }
+        if self.reg_ready_hist.is_some() && self.cycle % READY_SAMPLE == 0 { // AI [374] (DRAEM_MONITOR): worker contexts (0-14) with every register ready
+            let n = (0..15).filter(|&c| self.ctx_regs_all_ready(c)).count();
+            if let Some(h) = self.reg_ready_hist.as_mut() { h[n] += 1; }
         }
 
         let mut long_latency_op = [false; LANES];
@@ -2192,6 +2263,7 @@ impl Core {
                 if let Some(addr) = self.sram_access_addr(&instruction_to_execute) {
                     if self.bank_used[get_bank(addr)] {
                         stall[lane] = true;
+                        if self.monitor { self.sram_exec_stalls += 1; } // AI [383]
                     }
                 }
             }
@@ -2204,6 +2276,7 @@ impl Core {
                     || (Self::uses_noc_send(op) && noc_sends_executed >= NOC_SEND_PER_CYCLE)
                 {
                     stall[lane] = true;
+                    if self.monitor { self.struct_stalls += 1; } // AI [383]
                 }
             }
             if !switch_ctx[lane] && !stall[lane] {
@@ -3175,6 +3248,20 @@ impl Core {
                             origin_y: self.y_dim,
                         };
 
+                        // AI [380] (debug, from Y66c): catch a send to a core that does not exist at the sender, with the sender's state
+                        if (outgoing_flit.destination_y as u32) >= (CORES_IN_Y * CORES_IN_Y_STACK) as u32 {
+                            let c = self.context_in_progress;
+                            let regs: Vec<String> = (0..REGS_PER_CONTEXT).map(|r| format!("r{}=0x{:08X}{}", r, self.register_file[c * REGS_PER_CONTEXT + r], if self.register_ready[c * REGS_PER_CONTEXT + r] { "" } else { "(pending)" })).collect();
+                            println!("BADSEND cycle {} core {} ({},{}) lane {} ctx {} pc 0x{:04X} raw 0x{:08X} full_address 0x{:08X} mailbox {} value 0x{:08X}",
+                                self.cycle, self.core_id, self.x_dim, self.y_dim, lane, c, self.pc[c], instruction_to_execute.raw_instruction, full_address, mailbox_index, value_to_send);
+                            println!("BADSEND regs {}", regs.join(" "));
+                            println!("BADSEND lanes ctx {:?} pcs {:?} decoded {:?} fetch_pc {:?} owner {} excl {} runnable {:?} isb {}",
+                                self.lane_ctx, self.lane_ctx.iter().map(|&x| format!("0x{:04X}", self.pc[x])).collect::<Vec<_>>(),
+                                self.decoded_instruction.iter().map(|d| d.map(|d| format!("{:?}@0x{:04X}", d.operation, d.pc))).collect::<Vec<_>>(),
+                                self.fetch_pc, self.ctx_ownership, self.owner_exclusive, self.runnable, self.read_sram_word(&0x38u16) != 0);
+                            println!("BADSEND all pcs {:?}", self.pc.iter().map(|p| format!("0x{:04X}", p)).collect::<Vec<_>>());
+                            panic!("AI [380] BADSEND: core {} ctx {} sent to nonexistent core 0x{:X} (mailbox {}) at pc 0x{:04X}", self.core_id, c, core_address, mailbox_index, self.pc[c]);
+                        }
                         if self.output_noc_send.is_full_for(outgoing_flit.mailbox_id) {
                             switch_ctx[lane] = true;
                         } else {
@@ -3193,6 +3280,10 @@ impl Core {
                     Operation::SwitchCtx => {
                         switch_ctx[lane] = true;
                         self.pc[self.context_in_progress] += 4;
+                        let sleep = (instruction_to_execute.imm_0 & 0xFFFF) as u64; // AI [376]: `switchctx N`: do not run this context for N cycles (0 = plain switchctx)
+                        if sleep > 0 {
+                            self.sleep_until[self.context_in_progress] = self.cycle + sleep;
+                        }
                     }
                 }
                 if !switch_ctx[lane] && !stall[lane] {
@@ -3335,6 +3426,7 @@ impl Core {
         else {
             next_fetched_value = None;
             next_fetch_pc = None;
+            if self.monitor { self.sram_fetch_blocked += 1; } // AI [383]: fetch bubble
         }
 
         self.fetched_value[lane] = next_fetched_value;

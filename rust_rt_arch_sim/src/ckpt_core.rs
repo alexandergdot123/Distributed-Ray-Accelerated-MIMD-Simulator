@@ -113,6 +113,7 @@ impl Core {
             }
             p.u8(self.owner_exclusive as u8);
         });
+        r.f("sleep_until", |p| { p.u64(CTX_CNT as u64); for v in self.sleep_until.iter() { p.u64(*v); } }); // AI [376]
         r.f("ctx_ownership", |p| { p.i8(self.ctx_ownership); });
         r.f("fp_accumulation", |p| { p.vu32(&self.fp_accumulation); });
         r.f("register_file", |p| { p.vu32(&self.register_file); });
@@ -143,6 +144,7 @@ impl Core {
             r.f(name, |p| { p.vusize(v); });
         }
         if let Some(h) = &self.ready_hist { r.f("ready_hist", |p| { p.vu64(h); }); } // DRAEM_READY_HIST
+        if let Some(h) = &self.reg_ready_hist { r.f("reg_ready_hist", |p| { p.vu64(h); }); } // AI [374] DRAEM_MONITOR
         r.f("counters", |p| {
             p.usize(self.dram_bytes_read_close).usize(self.dram_bytes_read_far).usize(self.dram_bytes_wrote_close).usize(self.dram_bytes_wrote_far)
                 .usize(self.flits_sent).usize(self.flits_received).usize(self.flit_sent_manhattan_distance_traversed)
@@ -202,6 +204,7 @@ impl Core {
         r.g("mailbox_congestion", |c| self.mailbox_congestion = c.vusize());
         r.g("core_busy", |c| self.core_busy = c.vusize());
         if let Some(h) = self.ready_hist.as_mut() { r.g("ready_hist", |c| { let v = c.vu64(); for (i, x) in v.iter().enumerate().take(16) { h[i] = *x; } }); }
+        if let Some(h) = self.reg_ready_hist.as_mut() { r.g("reg_ready_hist", |c| { let v = c.vu64(); for (i, x) in v.iter().enumerate().take(16) { h[i] = *x; } }); } // AI [374]
         r.g("counters", |c| {
             self.dram_bytes_read_close = c.usize(); self.dram_bytes_read_far = c.usize(); self.dram_bytes_wrote_close = c.usize();
             self.dram_bytes_wrote_far = c.usize(); self.flits_sent = c.usize(); self.flits_received = c.usize();
@@ -215,6 +218,7 @@ impl Core {
         }
         r.g("mailbox_full_reported", |c| { let v = c.vbool(); for (i, x) in v.iter().enumerate().take(self.mailbox_full_reported.len()) { self.mailbox_full_reported[i] = *x; } });
         self.ckpt_load_lanes(r);
+        r.g("sleep_until", |c| { let n = c.u64() as usize; for i in 0..n { let v = c.u64(); if i < CTX_CNT { self.sleep_until[i] = v; } } }); // AI [376]
     }
 
     /// Lane state: the "lanes" record if its lane count matches LANES; otherwise (a LANES = 1 checkpoint, or another lane count) the

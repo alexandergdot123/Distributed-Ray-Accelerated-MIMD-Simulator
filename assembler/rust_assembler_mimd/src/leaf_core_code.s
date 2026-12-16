@@ -99,12 +99,14 @@ SEND_RAY_UP:
     and r3, r3, 0
 
     # send_packet(request_word, node->core_owner, 32 or 33);
-    lhu r9, r1, 34                  # r6 = node->core_owner
+#AI[379]    lhu r9, r1, 34                  # r6 = node->core_owner
+    or r9, r9, 0                    # AI [379] (Alex): no re-read of node->core_owner: send to the owner checked above (r9 untouched since). With 2 lanes another context could write 0xFFFF (NO_OWNER) in between and this sent to core 0xFFFF (Y66b crash 28.74M). Filler keeps every address.
     sll r12, r9, 6                  # AI [116]: core << 6 | pipe (r9 stays the owner for the SENDWAIT dump)
     or r11, r12, r11
     sendflit r6, r11
 send_ray_loop:
-    switchctx
+#AI[384] switchctx 16                    # AI [377] (Alex): sleep 16 cycles (reply poll: kept short)
+    switchctx 64                         # AI [384] (Alex: only N changes): reply poll 64 (was 16): fewer polls per forwarded ray
     # uint32_t msg_available = nb_recv(self.thread_id + 16);
     and r10, r15, 0xF               # r10 = thread_id
     add r11, r10, 16                # r11 = thread_id + 16 (shallow mailbox)
@@ -711,29 +713,34 @@ NO_DRAM_RAYS:
 
     # yield();
 CD_IDLE_SW:                              # AI [222] (Alex): idle back-off (only reached from CHECK_DONE; the line above is an unconditional jump)
-    jmp r13, RELAX                  # relax()
+#AI[381] jmp r13, RELAX                  # relax()
+    jmp r13, RELAX_12                    # AI [381] (Alex): idle back-off uses the long sleep too (was RELAX, which the far re-read waits share)
     beq r15, r15, ray_done, true
 
 RELAX_12:                                # AI [333] (Claude): 12 switchctx (4 x relax()), link r13. Call: jmp r13, RELAX_12 (NO_DRAM_RAYS)
-    switchctx
-    switchctx
-    switchctx
-    switchctx
-    switchctx
-    switchctx
-    switchctx
-    switchctx
-    switchctx
+#AI[381] switchctx 500                        # AI [378] (Alex): one sleep of 500 cycles replaces the chain of 9 switchctx
+#AI[384] switchctx 1200                       # AI [381] (Alex): longer sleep for 1 lane. Y68 vs Y65: the [378] sleeps were shorter than the old chains took on a 1-lane core (each plain switchctx waited a round of the other contexts), so idle passes ran 81% more often (12 + 3 old switchctx ~1,350 cycles per idle pass; now 2 x 1200 per pass)
+    switchctx 2500                       # AI [384] (Alex: only N changes): idle search back-off 2500 (was 1200): new rays over the NoC wake it
+    jmp r15, r13                         # AI [378]: return / retry right after the sleep
+    switchctx                            # AI [378]: unreachable filler (keeps every address unchanged)
+    switchctx                            # AI [378]: unreachable filler (keeps every address unchanged)
+    switchctx                            # AI [378]: unreachable filler (keeps every address unchanged)
+    switchctx                            # AI [378]: unreachable filler (keeps every address unchanged)
+    switchctx                            # AI [378]: unreachable filler (keeps every address unchanged)
+    switchctx                            # AI [378]: unreachable filler (keeps every address unchanged)
+    switchctx                            # AI [378]: unreachable filler (keeps every address unchanged)
 RELAX:                                   # AI [333] (Claude): relax() = 3 switchctx (back-off between far re-reads), link r13. Call: jmp r13, RELAX
-    switchctx
-    switchctx
-    switchctx
-    jmp r15, r13
+#AI[381] switchctx 150                        # AI [378] (Alex): one sleep of 150 cycles replaces the chain of 3 switchctx
+    switchctx 250                        # AI [381] (Alex): longer sleep for 1 lane. Y68 vs Y65: the [378] sleeps were shorter than the old chains took on a 1-lane core (each plain switchctx waited a round of the other contexts), so idle passes ran 81% more often (old 3-chain ~270 cycles)
+    jmp r15, r13                         # AI [378]: return / retry right after the sleep
+    switchctx                            # AI [378]: unreachable filler (keeps every address unchanged)
+    switchctx                            # AI [378]: unreachable filler (keeps every address unchanged)
 RELAX_R8:                                # AI [333] (Claude): relax() with link r8, for EMERG_POP_WAIT (r13 is live there)
-    switchctx
-    switchctx
-    switchctx
-    jmp r15, r8
+#AI[381] switchctx 150                        # AI [378] (Alex): one sleep of 150 cycles replaces the chain of 3 switchctx
+    switchctx 250                        # AI [381] (Alex): longer sleep for 1 lane. Y68 vs Y65: the [378] sleeps were shorter than the old chains took on a 1-lane core (each plain switchctx waited a round of the other contexts), so idle passes ran 81% more often (old 3-chain ~270 cycles)
+    jmp r15, r8                          # AI [378]: return / retry right after the sleep
+    switchctx                            # AI [378]: unreachable filler (keeps every address unchanged)
+    switchctx                            # AI [378]: unreachable filler (keeps every address unchanged)
 
 CHECK_DONE:
     # is_idle_leaf();
@@ -972,7 +979,8 @@ FP_NOT_PARKED:                           # AI [286]
     bne r8, r7, FLUSH_PARK, false  # AI [285] (Alex): hint true -> false (taken 45.9% of 189662, Y36 6-18M)
     beq r15, r15, ray_done, true
 INF_LOOP:
-    yield r8                            # yield()
+    switchctx 65535                      # AI [386] (Alex): parked for the rest of the frame: sleep 65535 instead of yield (no interrupts served)
+#AI[386]yield r8                            # yield()
     beq r15, r15, INF_LOOP, true         # goto inf_loop
 
 # ---------------------------------------------------------------------------------------------
@@ -1592,8 +1600,10 @@ NL_BC_OK:
     sub r10, r10, r11                    #   node stack - 4 * (core >> 12)
     srl r11, r15, 9
     and r11, r11, 3
-    bne r10, r11, RSV_ROLL, true         #   not my stack: full probability
-    srl r9, r9, 2                        #   my stack: d / 4
+#AI[372]    bne r10, r11, RSV_ROLL, true         #   not my stack: full probability
+    beq r10, r11, RSV_ROLL, true         # AI [372] (Alex): my stack: d (the old probability)
+#AI[372]    srl r9, r9, 2                        #   my stack: d / 4
+    sll r9, r9, 2                        # AI [372] (Alex): not my stack: 4 * d (4x the old probability; d <= 400 so 4d <= 1600 of 65536)
 RSV_ROLL:
     blte r9, r12, RSV_DONE, true         #   rand16 >= d: stay
     add r9, r14, CLONE_BUSY              # AI [290] (Alex): take the clone slot like every other CLONE_TGT writer. The park wrote its
@@ -1703,7 +1713,12 @@ NL_PK_CAPOK:
     srl r13, r15, 4
     beq r12, r13, NL_PK_LOOP, false  # my own old entry: drop it and look again   AI [285] (Alex): hint true -> false (taken 0.0% of 37970, Y36 6-18M)
     bne r11, r14, NL_PK_GO, false  # AI [249]: spawner-growth entry: no backlog check ([247] dropped them all: Y14 ramp)   AI [285] (Alex): hint true -> false (taken 0.2% of 37970, Y36 6-18M)
-    setmembits r14                       # AI [247] (Alex): check before switching. The entry may be stale (Y13 4M: 4,546 owners on
+    sll r13, r12, 3                      # AI [392] (Alex): r13 = the busy core's boot-table word 1 bit 31 (its node is a branch
+    add r13, r13, 20000                  #   node, kept by CLONE_COPY_LOAD); a branch node's receiver ring (RECV_QUEUE_OFF 32612) counts
+    setmembits r14                       #   too: the check read only the main ring, so a branch node backed up on rays back from its
+    lw_d r13, r13, 4                     #   leaves looked idle and every taker dropped its posts (Y78 q262 15-20M: main 0-3 rays, receiver
+    srl r13, r13, 31                     #   1.7K-4.8K, owners stuck at ~48).
+                                         # AI [247] (Alex): check before switching. The entry may be stale (Y13 4M: 4,546 owners on
     sll r9, r12, 3                       #   leaf 6338 with 2 rays queued; 2,546 recruits still joining it): read the busy core's node now
     add r9, r9, 20000                    #   (boot table 20000 + core*8 on stack 0: word 0 = queue index q)
     lw_d r9, r9, 0
@@ -1716,6 +1731,13 @@ NL_PK_CAPOK:
     lw_d r9, r11, 4                      #   tail
     lw_d r10, r11, 0                     #   head
     sub r9, r9, r10                      #   backlog bytes
+    beq r13, r14, PKG_BL_DONE, true      # AI [392]: leaf node: no receiver ring
+    add r11, r11, 32612                  #   receiver ring
+    lw_d r10, r11, 4                     #   tail
+    lw_d r11, r11, 0                     #   head
+    sub r10, r10, r11
+    add r9, r9, r10                      #   main + receiver backlog bytes
+PKG_BL_DONE:
     add r10, r14, 8192
     blte r9, r10, NL_PK_LOOP, true       #   128 rays or fewer now: not busy any more, drop the entry and look again
 NL_PK_GO:
@@ -1867,12 +1889,18 @@ SLOT_UPD_INTERRUPT_36:                   # AI [184] (Alex): mailbox 36: my new i
     intdis 36
     and r14, r14, 0
     add r6, r14, 36
+    add r7, r14, SU36_GATE               # AI [388] (Alex): mailbox 36 is enabled on every worker: same gate as EAT_RAY_INTERRUPT
+    atomadd r7, r7, 1
+    bne r7, r14, SU36_NONE, false        # AI [388]: another context is serving 36
     nonblock r7, r6
     bne r7, r14, SU36_HAVE, true
+    sw r14, SU36_GATE                    # AI [388]: empty: release
+SU36_NONE:                               # AI [388]
     intena 36
     jmp r15, r4
 SU36_HAVE:
     block r7, r6
+    sw r14, SU36_GATE                    # AI [388]: popped: release
     sw r7, CLONE_MY_SLOT
     intena 36
     jmp r15, r4
@@ -2182,18 +2210,31 @@ AABB_INTERSECT: #do not use r4, r9. r0 = ray, r1 = node, r7 = 0
 EAT_RAY_INTERRUPT: #working with r6-r14
     add r4, r8, 0                           # r4 = return address (saved from r8 by caller convention)
     intdis 32                               # disable_interrupts(channel)
+    and r14, r14, 0                         # r14 = 0 (zero register)   AI [388]: moved up (the gate below needs it)
+    add r7, r14, EAT_GATE_32                # AI [388] (Alex): mailbox gates, as in the branch handler: only the holder checks and pops,
+    atomadd r7, r7, 1                       #   and releases right after the pop (or at once if the mailbox is empty). Old value 0 wins.
+    bne r7, r14, EAT_TRY_33, false          # AI [388]: another context is serving 32
     nonblock r7, 32                             # r7 = nb_recv(channel) (0 if no message waiting)
-    and r14, r14, 0                         # r14 = 0 (zero register)
+#AI[388]and r14, r14, 0                         # r14 = 0 (zero register)
     bne r14, r7, CONTINUE_WITH_EAT_RAY_INTERRUPT, false  # if message waiting goto CONTINUE_WITH_EAT_RAY_INTERRUPT   AI [285] (Alex): hint true -> false (taken 29.7% of 27707473, Y36 6-18M)
+    sw r14, EAT_GATE_32                     # AI [388]: 32 empty: release its gate
+EAT_TRY_33:                                 # AI [388]
+    add r7, r14, EAT_GATE_33                # AI [388]
+    atomadd r7, r7, 1
+    bne r7, r14, EAT_NONE, false            # AI [388]: another context is serving 33
     nonblock r7, 33                         # AI fix [122b]: also take pipe 33. Interrupt enables survive a clone reboot, so a former
     bne r14, r7, EAT_RAY_FROM_33, false  #   branch core can have 33 enabled; a request left there made that context re-enter   AI [285] (Alex): hint true -> false (taken 0.0% of 19476919, Y36 6-18M)
+    sw r14, EAT_GATE_33                     # AI [388]: 33 empty: release its gate
+EAT_NONE:                                   # AI [388]
     intena 32                               #   this handler forever. It now gets the normal wrong-core reject below.
     jmp r15, r4                             # return
 EAT_RAY_FROM_33:
     block r7, 33
+    sw r14, EAT_GATE_33                     # AI [388]: popped: release the gate
     beq r15, r15, EAT_RAY_GOT, true
 CONTINUE_WITH_EAT_RAY_INTERRUPT:
     block r7, 32                                # r7 = blocking_recv(channel) (full flit value)
+    sw r14, EAT_GATE_32                     # AI [388]: popped: release the gate
 EAT_RAY_GOT:
     lw r6, FWD_CNT                          # AI [231] (Alex, Y1): one more forward request this window (idle rule)
     add r6, r6, 1
@@ -2340,7 +2381,9 @@ IRQ_CTX:                                 # AI [115]: dedicated interrupt context
     intena 36                            # AI [184]: core-list index updates
     and r3, r3, 0                        # AI [162]: r3 = 0 for this loop (handlers use r4-r14)
 IRQ_CTX_LOOP:
-    yield r8
+#AI[382]    yield r8
+#AI[384] switchctx 400                        # AI [382] (Alex): context 15 sleeps 400 cycles per idle pass (was 4 yields back to back: Y70 10-13M, the context-15 loop was ~11% of all instructions). An enabled interrupt (mailbox 32-36) wakes it early ([382] simulator) and the yields below serve it.
+    switchctx 2000                       # AI [384] (Alex: only N changes): context-15 idle sleep 2000 (was 400): its work is on a 50K / 30K timer; interrupts wake it
     yield r8                             # AI [222] (Alex): 4 yields per context-15 idle pass (was 1): interrupts are still served at
     yield r8                             #   every yield, but the NL_NEXT / CLONE_TGT check (5 instructions) runs every 4th turn
     yield r8
@@ -2945,6 +2988,9 @@ queue_loop_1_done:
     add r1, r1, 2072                     #   were cleared, and this SRAM is not downloaded, so a clone kept its old role's data there.
     sw r14, r1, 0
     sw r14, DONE_POLL_CNT                # AI fix [170] (Alex): same as branch: not-downloaded per-core words that nothing wrote before
+    sw r14, EAT_GATE_32                  # AI [388]: mailbox gates (not downloaded)
+    sw r14, EAT_GATE_33
+    sw r14, SU36_GATE
     sw r14, CLONE_NEXT_REQ               #   their first read keep a previous role's data after a clone reboot (cooldowns that never
     sw r14, REJ_LAST_TS                  #   expire, garbage counters). CLONE_WARMUP_DONE is meant to survive reboots and is left alone.
     sw r14, REJ_CNT
@@ -3287,6 +3333,12 @@ ROOT_NODE_ADDRESS:
 .data -1
 EAT_RAY_RETURN_ADDR:
 .data(16) -1
+EAT_GATE_32:                             # AI [388] (Alex): mailbox 32 gate (0 = free; the old-value-0 atomadd wins)
+.data 0
+EAT_GATE_33:                             # AI [388]: mailbox 33 gate
+.data 0
+SU36_GATE:                               # AI [388]: mailbox 36 gate
+.data 0
 DONE_POLL_CNT:                           # AI [135]: idle passes since the last RAYS_COMPLETED poll
 .data 0
 CLONE_WARMUP_DONE:                       # AI [136c]: 1 once this core has seen 1000 completed rays (not downloaded: 0 at power-up)

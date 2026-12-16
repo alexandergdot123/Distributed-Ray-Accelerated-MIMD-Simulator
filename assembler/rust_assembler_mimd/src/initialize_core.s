@@ -135,7 +135,9 @@ num_instructions_branch:
 #AI[364]    .data 3373   # AI [363] (Claude): RAY_ARRAY 0x34F8: (0x34F8 - 0x44) / 4 = 3373 (Y43 growth rule back, -3; image ends 0x4E40, node base 0x5000)
 #AI[366]    .data 3381   # AI [364] (Claude): RAY_ARRAY 0x3518: (0x3518 - 0x44) / 4 = 3381 (one busy ring per stack, posts on the node's home stack, 1/3 look past my own, +8; image ends 0x4E60, node base 0x5000)
 #AI[367]    .data 3387   # AI [366] (Claude): RAY_ARRAY 0x3530: (0x3530 - 0x44) / 4 = 3387 (BR_CNT upkeep + growth below 2500 branch cores, +6; image ends 0x4E78, node base 0x5000)
-    .data 3416   # AI [367] (Claude): RAY_ARRAY 0x35A4: (0x35A4 - 0x44) / 4 = 3416 (home-stack park at 1/4, nearest-first PK_ORDER table, +29; image ends 0x4EF0, node base 0x5000)
+#AI[388]    .data 3416   # AI [367] (Claude): RAY_ARRAY 0x35A4: (0x35A4 - 0x44) / 4 = 3416 (home-stack park at 1/4, nearest-first PK_ORDER table, +29; image ends 0x4EF0, node base 0x5000)
+#AI[392]    .data 3427   # AI [388] (Claude): RAY_ARRAY 0x35D0: (0x35D0 - 0x44) / 4 = 3427 (mailbox gates on 32 / 33, +11; image ends 0x4F24, node base 0x5000)
+    .data 3442   # AI [392] (Claude): RAY_ARRAY 0x360C: (0x360C - 0x44) / 4 = 3442 (Y75b + stale check and backlog tick count the receiver ring, +15; image ends 0x4F60, node base 0x5000)
 branch_addr_high:
     .data 0   
 branch_addr_low:
@@ -148,7 +150,9 @@ num_instructions_leaf:
 #AI[364]    .data 2552   # AI [362] (Claude): leaf RAY_ARRAY 0x267C: (0x267C - 0x44) / 4 + 106 = 2552 (workers enable pipe 32 at start, +1; image ends 0x3AFC, NODE_ARRAY_TOP 0x4300)
 #AI[366]    .data 2560   # AI [364] (Claude): leaf RAY_ARRAY 0x269C: (0x269C - 0x44) / 4 + 106 = 2560 (one busy ring per stack, posts on the node's home stack, 1/3 look past my own, +8)
 #AI[367]    .data 2566   # AI [366] (Claude): leaf RAY_ARRAY 0x26B4: (0x26B4 - 0x44) / 4 + 106 = 2566 (BR_CNT upkeep, +6)
-    .data 2595   # AI [367] (Claude): leaf RAY_ARRAY 0x2728: (0x2728 - 0x44) / 4 + 106 = 2595 (home-stack park at 1/4, nearest-first PK_ORDER table, +29)
+#AI[388]    .data 2595   # AI [367] (Claude): leaf RAY_ARRAY 0x2728: (0x2728 - 0x44) / 4 + 106 = 2595 (home-stack park at 1/4, nearest-first PK_ORDER table, +29)
+#AI[392]    .data 2613   # AI [388] (Claude): leaf RAY_ARRAY 0x2770: (0x2770 - 0x44) / 4 + 106 = 2613 (mailbox gates on 32 / 33 / 36, +18)
+    .data 2623   # AI [392] (Claude): leaf RAY_ARRAY 0x2798: (0x2798 - 0x44) / 4 + 106 = 2623 (Y75b + busy-post stale check counts a branch poster's receiver ring, +10)
 leaf_addr_high:
     .data 0   
 leaf_addr_low:
